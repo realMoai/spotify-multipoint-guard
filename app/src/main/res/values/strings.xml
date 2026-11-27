@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">Spotify Multipoint Guard</string>
+    <string name="module_description">Prevents Bluetooth multipoint pause/resume loops by swallowing external media controls on your phone while Spotify Connect is playing on another device.</string>
+    <string name="status_inactive_title">Waiting for Vector / Xposed Service</string>
+    <string name="status_inactive_detail">Enable this module in Vector Manager and scope com.spotify.music, then restart Spotify.</string>
+    <string name="btn_request_scope">Request Spotify Scope</string>
+    <string name="btn_restart_spotify">Restart Spotify</string>
+</resources>

@@ -1,0 +1,331 @@
+﻿package realmoai.multipointguard
+
+/**
+ * Pure decision engine that tracks Spotify's local vs. remote (Spotify Connect)
+ * playback state and decides whether incoming media commands, broadcasts,
+ * becoming-noisy events, or audio-focus losses should be swallowed to prevent
+ * Bluetooth multipoint pause/resume loops.
+ */
+class MultipointGuardPolicy(
+    private val localAudioGraceMs: Long = DEFAULT_LOCAL_AUDIO_GRACE_MS,
+    private val oscillationWindowMs: Long = DEFAULT_OSCILLATION_WINDOW_MS,
+    private val oscillationCooldownMs: Long = DEFAULT_OSCILLATION_COOLDOWN_MS,
+) {
+    enum class TransportCommand {
+        PLAY,
+        PAUSE,
+        STOP,
+        SKIP_NEXT,
+        SKIP_PREVIOUS,
+    }
+
+    data class Decision(
+        val shouldBlock: Boolean,
+        val reason: String,
+    )
+
+    private val lock = Any()
+
+    @Volatile
+    private var hasRemoteVolumeProvider: Boolean = false
+
+    @Volatile
+    private var playbackState: Int = STATE_NONE
+
+    @Volatile
+    private var hasAudioFocus: Boolean = false
+
+    @Volatile
+    private var activeLocalTracks: Int = 0
+
+    @Volatile
+    private var lastLocalAudioActiveMs: Long = 0L
+
+    private var lastPlaybackFlipMs: Long = -1L
+    private var lastPlaybackFlipWasPlay: Boolean = false
+    private var rapidFlipCount: Int = 0
+    private var oscillationCooldownUntilMs: Long = 0L
+
+    fun onPlaybackToRemote() {
+        hasRemoteVolumeProvider = true
+    }
+
+    fun onPlaybackToLocal() {
+        hasRemoteVolumeProvider = false
+    }
+
+    fun onPlaybackStateChanged(state: Int) {
+        playbackState = state
+    }
+
+    fun onSessionDeactivated() {
+        hasRemoteVolumeProvider = false
+        playbackState = STATE_NONE
+    }
+
+    fun onAudioFocusGranted() {
+        hasAudioFocus = true
+    }
+
+    fun onAudioFocusAbandoned() {
+        hasAudioFocus = false
+    }
+
+    fun updateLocalAudioSnapshot(
+        activeTrackCount: Int,
+        systemMusicActive: Boolean,
+        nowMs: Long,
+    ) {
+        activeLocalTracks = activeTrackCount.coerceAtLeast(0)
+        if (activeLocalTracks > 0 || (hasAudioFocus && systemMusicActive)) {
+            lastLocalAudioActiveMs = nowMs
+        }
+    }
+
+    fun isRemotePlaybackActive(nowMs: Long): Boolean {
+        if (hasRemoteVolumeProvider) {
+            return true
+        }
+        val sessionLooksPlaying =
+            playbackState == STATE_PLAYING || playbackState == STATE_BUFFERING
+        if (!sessionLooksPlaying) {
+            return false
+        }
+        if (activeLocalTracks > 0 || hasAudioFocus) {
+            return false
+        }
+        return (nowMs - lastLocalAudioActiveMs) > localAudioGraceMs
+    }
+
+    fun isLocallyPlaying(nowMs: Long): Boolean {
+        if (hasRemoteVolumeProvider) return false
+        return activeLocalTracks > 0 ||
+            (playbackState == STATE_PLAYING && (nowMs - lastLocalAudioActiveMs) <= localAudioGraceMs)
+    }
+
+    fun shouldClampPlaybackStateToPaused(
+        reportedState: Int,
+        config: GuardConfig,
+        nowMs: Long,
+    ): Decision {
+        if (!config.enabled || !config.suppressRemotePlayingState) {
+            return Decision(false, "clamp_disabled")
+        }
+        val reportingActive = reportedState == STATE_PLAYING || reportedState == STATE_BUFFERING
+        if (!reportingActive) {
+            return Decision(false, "state_not_playing($reportedState)")
+        }
+        if (hasRemoteVolumeProvider) {
+            return Decision(true, "clamp_remote_volume_provider")
+        }
+        if (activeLocalTracks > 0 || hasAudioFocus) {
+            return Decision(false, "local_audio_or_focus_active")
+        }
+        val silentPastGrace = (nowMs - lastLocalAudioActiveMs) > localAudioGraceMs
+        return if (silentPastGrace) {
+            Decision(true, "clamp_silent_remote_connect")
+        } else {
+            Decision(false, "within_local_grace")
+        }
+    }
+
+    fun shouldBlockMediaKey(
+        keyCode: Int,
+        config: GuardConfig,
+        nowMs: Long,
+    ): Decision {
+        if (!config.enabled) {
+            return Decision(false, "guard_disabled")
+        }
+
+        val remote = isRemotePlaybackActive(nowMs)
+        if (remote && config.blockRemoteMediaButtons) {
+            if (isPlayPauseStopKey(keyCode)) {
+                return Decision(true, "remote_media_key($keyCode)")
+            }
+            if (config.blockRemoteSkipKeys && isSkipKey(keyCode)) {
+                return Decision(true, "remote_skip_key($keyCode)")
+            }
+        }
+
+        if (!remote && config.guardLocalDedicatedPause && keyCode == KEYCODE_MEDIA_PAUSE) {
+            if (isLocallyPlaying(nowMs)) {
+                return Decision(true, "local_dedicated_pause_key($keyCode)")
+            }
+        }
+
+        if (!remote && config.breakOscillationLoops && isPlayPauseStopKey(keyCode)) {
+            val isPlayCommand = keyCode == KEYCODE_MEDIA_PLAY ||
+                (keyCode == KEYCODE_MEDIA_PLAY_PAUSE && !isLocallyPlaying(nowMs))
+            val oscillation = checkOscillation(isPlayCommand, nowMs)
+            if (oscillation != null) {
+                return oscillation
+            }
+        }
+
+        return Decision(false, "allowed_key($keyCode, remote=$remote)")
+    }
+
+    fun shouldBlockTransportCommand(
+        command: TransportCommand,
+        config: GuardConfig,
+        nowMs: Long,
+    ): Decision {
+        if (!config.enabled) {
+            return Decision(false, "guard_disabled")
+        }
+
+        val remote = isRemotePlaybackActive(nowMs)
+        if (remote && config.blockRemoteTransportControls) {
+            return when (command) {
+                TransportCommand.PLAY,
+                TransportCommand.PAUSE,
+                TransportCommand.STOP -> Decision(true, "remote_transport($command)")
+                TransportCommand.SKIP_NEXT,
+                TransportCommand.SKIP_PREVIOUS -> {
+                    if (config.blockRemoteSkipKeys) {
+                        Decision(true, "remote_transport($command)")
+                    } else {
+                        Decision(false, "allowed_remote_skip($command)")
+                    }
+                }
+            }
+        }
+
+        if (!remote && config.breakOscillationLoops &&
+            (command == TransportCommand.PLAY || command == TransportCommand.PAUSE || command == TransportCommand.STOP)
+        ) {
+            val oscillation = checkOscillation(command == TransportCommand.PLAY, nowMs)
+            if (oscillation != null) {
+                return oscillation
+            }
+        }
+
+        return Decision(false, "allowed_transport($command, remote=$remote)")
+    }
+
+    fun shouldBlockMediaButtonBroadcast(
+        config: GuardConfig,
+        nowMs: Long,
+    ): Decision {
+        if (!config.enabled) {
+            return Decision(false, "guard_disabled")
+        }
+
+        val remote = isRemotePlaybackActive(nowMs)
+        if (remote && config.blockMediaButtonBroadcastsWhenRemote) {
+            return Decision(true, "remote_media_button_broadcast")
+        }
+
+        if (config.blockColdStartBroadcasts && !isLocallyPlaying(nowMs) && playbackState != STATE_PAUSED) {
+            return Decision(true, "cold_start_media_button_broadcast")
+        }
+
+        return Decision(false, "allowed_broadcast(remote=$remote)")
+    }
+
+    fun shouldBlockBecomingNoisy(
+        bluetoothAudioConnected: Boolean,
+        config: GuardConfig,
+    ): Decision {
+        if (!config.enabled) {
+            return Decision(false, "guard_disabled")
+        }
+        if (config.ignoreBecomingNoisyWhileBtConnected && bluetoothAudioConnected) {
+            return Decision(true, "becoming_noisy_bt_still_connected")
+        }
+        return Decision(false, "allowed_becoming_noisy(bt=$bluetoothAudioConnected)")
+    }
+
+    fun shouldIgnoreAudioFocusChange(
+        focusChange: Int,
+        config: GuardConfig,
+    ): Decision {
+        if (!config.enabled) {
+            return Decision(false, "guard_disabled")
+        }
+
+        return when (focusChange) {
+            AUDIOFOCUS_LOSS_TRANSIENT,
+            AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                if (config.ignoreTransientAudioFocusLoss) {
+                    Decision(true, "ignore_transient_focus_loss($focusChange)")
+                } else {
+                    Decision(false, "allowed_focus_change($focusChange)")
+                }
+            }
+            AUDIOFOCUS_LOSS -> {
+                if (config.ignorePermanentAudioFocusLoss) {
+                    Decision(true, "ignore_permanent_focus_loss($focusChange)")
+                } else {
+                    Decision(false, "allowed_focus_change($focusChange)")
+                }
+            }
+            else -> Decision(false, "allowed_focus_change($focusChange)")
+        }
+    }
+
+    /**
+     * Detects rapid opposing Play/Pause oscillations (such as multipoint A2DP ping-ponging
+     * every ~700-1500ms) and engages a short cooldown to break the loop cleanly.
+     */
+    private fun checkOscillation(isPlayCommand: Boolean, nowMs: Long): Decision? = synchronized(lock) {
+        if (nowMs < oscillationCooldownUntilMs) {
+            return Decision(true, "oscillation_cooldown")
+        }
+
+        val withinWindow = lastPlaybackFlipMs >= 0L && (nowMs - lastPlaybackFlipMs) <= oscillationWindowMs
+        if (withinWindow && lastPlaybackFlipWasPlay != isPlayCommand) {
+            rapidFlipCount++
+            lastPlaybackFlipMs = nowMs
+            lastPlaybackFlipWasPlay = isPlayCommand
+            if (rapidFlipCount >= OSCILLATION_TRIP_THRESHOLD) {
+                oscillationCooldownUntilMs = nowMs + oscillationCooldownMs
+                rapidFlipCount = 0
+                return Decision(true, "oscillation_loop_tripped")
+            }
+        } else {
+            rapidFlipCount = 1
+            lastPlaybackFlipMs = nowMs
+            lastPlaybackFlipWasPlay = isPlayCommand
+        }
+        return null
+    }
+
+    companion object {
+        const val DEFAULT_LOCAL_AUDIO_GRACE_MS = 1200L
+        const val DEFAULT_OSCILLATION_WINDOW_MS = 2500L
+        const val DEFAULT_OSCILLATION_COOLDOWN_MS = 3000L
+        private const val OSCILLATION_TRIP_THRESHOLD = 2
+
+        const val STATE_NONE = 0
+        const val STATE_STOPPED = 1
+        const val STATE_PAUSED = 2
+        const val STATE_PLAYING = 3
+        const val STATE_BUFFERING = 6
+
+        const val KEYCODE_HEADSETHOOK = 79
+        const val KEYCODE_MEDIA_PLAY_PAUSE = 85
+        const val KEYCODE_MEDIA_STOP = 86
+        const val KEYCODE_MEDIA_NEXT = 87
+        const val KEYCODE_MEDIA_PREVIOUS = 88
+        const val KEYCODE_MEDIA_PLAY = 126
+        const val KEYCODE_MEDIA_PAUSE = 127
+
+        const val AUDIOFOCUS_LOSS = -1
+        const val AUDIOFOCUS_LOSS_TRANSIENT = -2
+        const val AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK = -3
+
+        fun isPlayPauseStopKey(keyCode: Int): Boolean {
+            return keyCode == KEYCODE_MEDIA_PLAY ||
+                keyCode == KEYCODE_MEDIA_PAUSE ||
+                keyCode == KEYCODE_MEDIA_PLAY_PAUSE ||
+                keyCode == KEYCODE_MEDIA_STOP ||
+                keyCode == KEYCODE_HEADSETHOOK
+        }
+
+        fun isSkipKey(keyCode: Int): Boolean {
+            return keyCode == KEYCODE_MEDIA_NEXT || keyCode == KEYCODE_MEDIA_PREVIOUS
+        }
+    }
+}
