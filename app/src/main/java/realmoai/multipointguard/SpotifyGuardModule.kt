@@ -3,13 +3,10 @@
 import android.app.Application
 import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.ContextWrapper
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
-import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.AudioTrack
@@ -81,7 +78,6 @@ class SpotifyGuardModule : XposedModule() {
 
         loadRemoteConfig()
         hookApplicationCreate(param.classLoader)
-        hookDynamicBecomingNoisyReceivers()
         hookMediaSession()
         hookAudioTrack()
         hookAudioManager()
@@ -114,53 +110,6 @@ class SpotifyGuardModule : XposedModule() {
                 result
             }
         }.onFailure { log(Log.WARN, TAG, "Failed hooking Application.onCreate", it) }
-    }
-
-    private fun hookDynamicBecomingNoisyReceivers() {
-        val registerMethods = ContextWrapper::class.java.declaredMethods.filter { m ->
-            m.name == "registerReceiver" &&
-                m.parameterTypes.size >= 2 &&
-                BroadcastReceiver::class.java.isAssignableFrom(m.parameterTypes[0]) &&
-                IntentFilter::class.java.isAssignableFrom(m.parameterTypes[1])
-        }
-        for (method in registerMethods) {
-            runCatching {
-                hookOnce(method) { chain ->
-                    val receiver = chain.getArg(0) as? BroadcastReceiver
-                    val filter = chain.getArg(1) as? IntentFilter
-                    if (receiver != null && filter != null &&
-                        filter.hasAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
-                    ) {
-                        hookBecomingNoisyReceiverClass(receiver.javaClass)
-                    }
-                    chain.proceed()
-                }
-            }.onFailure { log(Log.WARN, TAG, "Failed hooking ContextWrapper.registerReceiver", it) }
-        }
-    }
-
-    private fun hookBecomingNoisyReceiverClass(receiverClass: Class<*>) {
-        if (!BroadcastReceiver::class.java.isAssignableFrom(receiverClass)) return
-        runCatching {
-            val onReceive = receiverClass.getMethod(
-                "onReceive",
-                Context::class.java,
-                Intent::class.java,
-            )
-            hookOnce(onReceive) { chain ->
-                val intent = chain.getArg(1) as? Intent
-                if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
-                    val btConnected = isBluetoothAudioConnected()
-                    val decision = policy.shouldBlockBecomingNoisy(btConnected, config)
-                    if (decision.shouldBlock) {
-                        debugLog("Blocked ACTION_AUDIO_BECOMING_NOISY(${receiverClass.simpleName}): ${decision.reason}")
-                        return@hookOnce null
-                    }
-                }
-                chain.proceed()
-            }
-            debugLog("Hooked BecomingNoisy receiver: ${receiverClass.name}")
-        }.onFailure { log(Log.WARN, TAG, "Failed hooking BecomingNoisy receiver ${receiverClass.name}", it) }
     }
 
     @Suppress("DEPRECATION")
@@ -500,19 +449,6 @@ class SpotifyGuardModule : XposedModule() {
         }.onFailure {
             log(Log.WARN, TAG, "Failed hooking onAudioFocusChange on ${listenerClass.name}", it)
         }
-    }
-
-    private fun isBluetoothAudioConnected(): Boolean {
-        val am = audioManager ?: return false
-        return runCatching {
-            am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { device ->
-                device.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                    device.type == AudioDeviceInfo.TYPE_HEARING_AID ||
-                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                        (device.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-                            device.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
-            }
-        }.getOrDefault(false)
     }
 
     private fun refreshLocalAudioSnapshot() {

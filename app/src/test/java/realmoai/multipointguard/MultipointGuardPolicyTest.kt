@@ -34,22 +34,21 @@ class MultipointGuardPolicyTest {
     @Test
     fun `fallback detects remote playback when playing without local audio past grace window`() {
         val policy = MultipointGuardPolicy(localAudioGraceMs = 1200L)
-        val noLocalPauseGuard = defaultConfig.copy(guardLocalDedicatedPause = false)
         policy.updateLocalAudioSnapshot(activeTrackCount = 1, systemMusicActive = true, nowMs = 1_000L)
         policy.onPlaybackStateChanged(MultipointGuardPolicy.STATE_PLAYING)
         policy.updateLocalAudioSnapshot(activeTrackCount = 0, systemMusicActive = false, nowMs = 1_500L)
 
         // Within grace window -> treated as local track transition
         assertFalse(policy.isRemotePlaybackActive(2_000L))
-        assertFalse(policy.shouldBlockMediaKey(MultipointGuardPolicy.KEYCODE_MEDIA_PAUSE, noLocalPauseGuard, 2_000L).shouldBlock)
+        assertFalse(policy.shouldBlockMediaKey(MultipointGuardPolicy.KEYCODE_MEDIA_PAUSE, defaultConfig, 2_000L).shouldBlock)
 
         // Past grace window with no audio focus and no active AudioTrack -> treated as remote
         assertTrue(policy.isRemotePlaybackActive(3_000L))
-        assertTrue(policy.shouldBlockMediaKey(MultipointGuardPolicy.KEYCODE_MEDIA_PAUSE, noLocalPauseGuard, 3_000L).shouldBlock)
+        assertTrue(policy.shouldBlockMediaKey(MultipointGuardPolicy.KEYCODE_MEDIA_PAUSE, defaultConfig, 3_000L).shouldBlock)
     }
 
     @Test
-    fun `allows play_pause and local resume while blocking dedicated KEYCODE_MEDIA_PAUSE locally`() {
+    fun `default safe config allows local pause and resume normally`() {
         val policy = MultipointGuardPolicy()
         policy.onPlaybackToLocal()
         policy.onAudioFocusGranted()
@@ -57,10 +56,13 @@ class MultipointGuardPolicyTest {
         policy.onPlaybackStateChanged(MultipointGuardPolicy.STATE_PLAYING)
 
         assertFalse(policy.isRemotePlaybackActive(10_500L))
-        // Default config blocks dedicated KEYCODE_MEDIA_PAUSE (sent by BT multipoint)
-        assertTrue(policy.shouldBlockMediaKey(MultipointGuardPolicy.KEYCODE_MEDIA_PAUSE, defaultConfig, 10_500L).shouldBlock)
-        // Physical headset PLAY_PAUSE toggle still works
+        // Safe defaults do NOT block dedicated local PAUSE (so putting earbuds in case still pauses)
+        assertFalse(policy.shouldBlockMediaKey(MultipointGuardPolicy.KEYCODE_MEDIA_PAUSE, defaultConfig, 10_500L).shouldBlock)
         assertFalse(policy.shouldBlockMediaKey(MultipointGuardPolicy.KEYCODE_MEDIA_PLAY_PAUSE, defaultConfig, 10_500L).shouldBlock)
+
+        // Opt-in dedicated pause guard still works when explicitly enabled
+        val optInConfig = defaultConfig.copy(guardLocalDedicatedPause = true)
+        assertTrue(policy.shouldBlockMediaKey(MultipointGuardPolicy.KEYCODE_MEDIA_PAUSE, optInConfig, 10_600L).shouldBlock)
 
         // Paused locally: pressing Play on headphones must still work
         policy.onAudioFocusAbandoned()
@@ -94,17 +96,12 @@ class MultipointGuardPolicyTest {
     }
 
     @Test
-    fun `becoming noisy is blocked only while bluetooth audio remains connected`() {
+    fun `audio focus loss filtering is off by default and respects opt-in flags`() {
         val policy = MultipointGuardPolicy()
-        assertTrue(policy.shouldBlockBecomingNoisy(bluetoothAudioConnected = true, defaultConfig).shouldBlock)
-        assertFalse(policy.shouldBlockBecomingNoisy(bluetoothAudioConnected = false, defaultConfig).shouldBlock)
-    }
+        assertFalse(policy.shouldIgnoreAudioFocusChange(MultipointGuardPolicy.AUDIOFOCUS_LOSS_TRANSIENT, defaultConfig).shouldBlock)
+        assertFalse(policy.shouldIgnoreAudioFocusChange(MultipointGuardPolicy.AUDIOFOCUS_LOSS, defaultConfig).shouldBlock)
 
-    @Test
-    fun `audio focus loss filtering respects transient and permanent flags`() {
-        val policy = MultipointGuardPolicy()
         val transientOnly = defaultConfig.copy(ignoreTransientAudioFocusLoss = true)
-
         assertTrue(policy.shouldIgnoreAudioFocusChange(MultipointGuardPolicy.AUDIOFOCUS_LOSS_TRANSIENT, transientOnly).shouldBlock)
         assertTrue(policy.shouldIgnoreAudioFocusChange(MultipointGuardPolicy.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK, transientOnly).shouldBlock)
         assertFalse(policy.shouldIgnoreAudioFocusChange(MultipointGuardPolicy.AUDIOFOCUS_LOSS, transientOnly).shouldBlock)
@@ -116,17 +113,16 @@ class MultipointGuardPolicyTest {
     @Test
     fun `presets detect correctly`() {
         assertEquals(GuardPreset.RECOMMENDED, GuardConfig.RECOMMENDED_DEFAULTS.detectPreset())
-        assertEquals(GuardPreset.STRICT, GuardConfig.STRICT_DEFAULTS.detectPreset())
+        assertEquals(GuardPreset.STRICT_REMOTE, GuardConfig.STRICT_REMOTE_DEFAULTS.detectPreset())
         assertEquals(
             GuardPreset.CUSTOM,
-            GuardConfig.RECOMMENDED_DEFAULTS.copy(blockRemoteSkipKeys = true).detectPreset(),
+            GuardConfig.RECOMMENDED_DEFAULTS.copy(guardLocalDedicatedPause = true).detectPreset(),
         )
     }
 
     @Test
     fun `clamps MediaSession STATE_PLAYING to PAUSED when playing remotely without local audio`() {
         val policy = MultipointGuardPolicy(localAudioGraceMs = 1200L)
-        // Playing on laptop: no local AudioTrack and no local AudioFocus
         assertTrue(
             policy.shouldClampPlaybackStateToPaused(
                 MultipointGuardPolicy.STATE_PLAYING,
@@ -135,7 +131,6 @@ class MultipointGuardPolicyTest {
             ).shouldBlock,
         )
 
-        // Playing locally on phone: holds AudioFocus -> must NOT clamp
         policy.onAudioFocusGranted()
         assertFalse(
             policy.shouldClampPlaybackStateToPaused(
@@ -145,7 +140,6 @@ class MultipointGuardPolicyTest {
             ).shouldBlock,
         )
 
-        // Even if Spotify sends PAUSED, never clamp
         policy.onAudioFocusAbandoned()
         assertFalse(
             policy.shouldClampPlaybackStateToPaused(
@@ -166,7 +160,6 @@ class MultipointGuardPolicyTest {
         assertFalse(policy.shouldBlockMediaKey(MultipointGuardPolicy.KEYCODE_MEDIA_PAUSE, disabled, 5_000L).shouldBlock)
         assertFalse(policy.shouldBlockTransportCommand(MultipointGuardPolicy.TransportCommand.PAUSE, disabled, 5_000L).shouldBlock)
         assertFalse(policy.shouldBlockMediaButtonBroadcast(disabled, 5_000L).shouldBlock)
-        assertFalse(policy.shouldBlockBecomingNoisy(bluetoothAudioConnected = true, disabled).shouldBlock)
         assertFalse(policy.shouldIgnoreAudioFocusChange(MultipointGuardPolicy.AUDIOFOCUS_LOSS_TRANSIENT, disabled).shouldBlock)
     }
 }

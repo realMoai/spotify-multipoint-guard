@@ -393,23 +393,11 @@ private fun MultipointGuardScreen() {
                     exit = fadeOut() + shrinkVertically(),
                 ) {
                     Column {
-                        SmallTitle(text = "Local Playback (Listening on Phone)")
+                        SmallTitle(text = "Local Playback (Advanced / Opt-In)")
                         Card(modifier = Modifier.padding(horizontal = 12.dp)) {
                             SwitchPreference(
-                                title = "Ignore Dedicated PAUSE Key",
-                                summary = "Drop KEYCODE_MEDIA_PAUSE (sent automatically by multipoint headphones during switches) while keeping PLAY_PAUSE toggles",
-                                checked = config.guardLocalDedicatedPause,
-                                enabled = controlsEnabled,
-                                onCheckedChange = { checked ->
-                                    haptic.performHapticFeedback(
-                                        if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
-                                    )
-                                    updateConfig { it.copy(guardLocalDedicatedPause = checked) }
-                                },
-                            )
-                            SwitchPreference(
                                 title = "Break Pause/Resume Oscillation Loops",
-                                summary = "Detect rapid opposing Play/Pause ping-ponging (e.g. triggered by Telegram/app sounds) and dampen commands for 3s",
+                                summary = "Detect rapid opposing Play/Pause ping-ponging (<2.5s) and dampen commands for 3s without blocking normal single pauses",
                                 checked = config.breakOscillationLoops,
                                 enabled = controlsEnabled,
                                 onCheckedChange = { checked ->
@@ -420,20 +408,20 @@ private fun MultipointGuardScreen() {
                                 },
                             )
                             SwitchPreference(
-                                title = "Ignore Becoming-Noisy While BT Connected",
-                                summary = "Drop ACTION_AUDIO_BECOMING_NOISY hiccups during multipoint A2DP handoffs if Bluetooth audio is still connected",
-                                checked = config.ignoreBecomingNoisyWhileBtConnected,
+                                title = "Ignore Dedicated PAUSE Key",
+                                summary = "Warning: drops KEYCODE_MEDIA_PAUSE locally—may prevent in-ear detection or putting earbuds in the case from pausing Spotify",
+                                checked = config.guardLocalDedicatedPause,
                                 enabled = controlsEnabled,
                                 onCheckedChange = { checked ->
                                     haptic.performHapticFeedback(
                                         if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
                                     )
-                                    updateConfig { it.copy(ignoreBecomingNoisyWhileBtConnected = checked) }
+                                    updateConfig { it.copy(guardLocalDedicatedPause = checked) }
                                 },
                             )
                             SwitchPreference(
                                 title = "Ignore Transient Audio Focus Loss",
-                                summary = "Prevent brief messaging sounds (Telegram, WhatsApp) from ducking or pausing Spotify",
+                                summary = "Warning: Spotify will keep playing over Instagram Reels, YouTube Shorts, and voice notes",
                                 checked = config.ignoreTransientAudioFocusLoss,
                                 enabled = controlsEnabled,
                                 onCheckedChange = { checked ->
@@ -445,7 +433,7 @@ private fun MultipointGuardScreen() {
                             )
                             SwitchPreference(
                                 title = "Ignore Permanent Audio Focus Loss",
-                                summary = "Keep Spotify playing even when another media app requests exclusive audio focus",
+                                summary = "Warning: Spotify will play simultaneously over YouTube and other media apps",
                                 checked = config.ignorePermanentAudioFocusLoss,
                                 enabled = controlsEnabled,
                                 onCheckedChange = { checked ->

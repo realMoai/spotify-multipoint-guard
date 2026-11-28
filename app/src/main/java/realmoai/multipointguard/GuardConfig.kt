@@ -3,8 +3,8 @@
 import android.content.SharedPreferences
 
 enum class GuardPreset(val label: String) {
-    RECOMMENDED("Recommended (Multipoint)"),
-    STRICT("Strict (Aggressive)"),
+    RECOMMENDED("Recommended (Safe)"),
+    STRICT_REMOTE("Strict Remote"),
     CUSTOM("Custom"),
 }
 
@@ -21,10 +21,9 @@ data class GuardConfig(
     val blockRemoteSkipKeys: Boolean = false,
     val blockMediaButtonBroadcastsWhenRemote: Boolean = true,
     val blockColdStartBroadcasts: Boolean = false,
-    // Local playback (multipoint protection while listening on phone)
-    val guardLocalDedicatedPause: Boolean = true,
+    // Local playback (opt-in advanced overrides; safe defaults keep normal focus & disconnect pause)
     val breakOscillationLoops: Boolean = true,
-    val ignoreBecomingNoisyWhileBtConnected: Boolean = true,
+    val guardLocalDedicatedPause: Boolean = false,
     val ignoreTransientAudioFocusLoss: Boolean = false,
     val ignorePermanentAudioFocusLoss: Boolean = false,
     // Diagnostics
@@ -33,7 +32,7 @@ data class GuardConfig(
     fun detectPreset(): GuardPreset {
         return when {
             matchesProfile(RECOMMENDED_DEFAULTS) -> GuardPreset.RECOMMENDED
-            matchesProfile(STRICT_DEFAULTS) -> GuardPreset.STRICT
+            matchesProfile(STRICT_REMOTE_DEFAULTS) -> GuardPreset.STRICT_REMOTE
             else -> GuardPreset.CUSTOM
         }
     }
@@ -45,9 +44,8 @@ data class GuardConfig(
             blockRemoteSkipKeys == other.blockRemoteSkipKeys &&
             blockMediaButtonBroadcastsWhenRemote == other.blockMediaButtonBroadcastsWhenRemote &&
             blockColdStartBroadcasts == other.blockColdStartBroadcasts &&
-            guardLocalDedicatedPause == other.guardLocalDedicatedPause &&
             breakOscillationLoops == other.breakOscillationLoops &&
-            ignoreBecomingNoisyWhileBtConnected == other.ignoreBecomingNoisyWhileBtConnected &&
+            guardLocalDedicatedPause == other.guardLocalDedicatedPause &&
             ignoreTransientAudioFocusLoss == other.ignoreTransientAudioFocusLoss &&
             ignorePermanentAudioFocusLoss == other.ignorePermanentAudioFocusLoss
     }
@@ -61,9 +59,8 @@ data class GuardConfig(
             .putBoolean(KEY_BLOCK_REMOTE_SKIP, blockRemoteSkipKeys)
             .putBoolean(KEY_BLOCK_REMOTE_BROADCASTS, blockMediaButtonBroadcastsWhenRemote)
             .putBoolean(KEY_BLOCK_COLD_START_BROADCASTS, blockColdStartBroadcasts)
-            .putBoolean(KEY_GUARD_LOCAL_DEDICATED_PAUSE, guardLocalDedicatedPause)
             .putBoolean(KEY_BREAK_OSCILLATION_LOOPS, breakOscillationLoops)
-            .putBoolean(KEY_IGNORE_BECOMING_NOISY_BT, ignoreBecomingNoisyWhileBtConnected)
+            .putBoolean(KEY_GUARD_LOCAL_DEDICATED_PAUSE, guardLocalDedicatedPause)
             .putBoolean(KEY_IGNORE_TRANSIENT_FOCUS_LOSS, ignoreTransientAudioFocusLoss)
             .putBoolean(KEY_IGNORE_PERMANENT_FOCUS_LOSS, ignorePermanentAudioFocusLoss)
             .putBoolean(KEY_DEBUG_LOGGING, debugLogging)
@@ -80,9 +77,8 @@ data class GuardConfig(
         const val KEY_BLOCK_REMOTE_SKIP = "block_remote_skip"
         const val KEY_BLOCK_REMOTE_BROADCASTS = "block_remote_broadcasts"
         const val KEY_BLOCK_COLD_START_BROADCASTS = "block_cold_start_broadcasts"
-        const val KEY_GUARD_LOCAL_DEDICATED_PAUSE = "guard_local_dedicated_pause"
         const val KEY_BREAK_OSCILLATION_LOOPS = "break_oscillation_loops"
-        const val KEY_IGNORE_BECOMING_NOISY_BT = "ignore_becoming_noisy_bt"
+        const val KEY_GUARD_LOCAL_DEDICATED_PAUSE = "guard_local_dedicated_pause"
         const val KEY_IGNORE_TRANSIENT_FOCUS_LOSS = "ignore_transient_focus_loss"
         const val KEY_IGNORE_PERMANENT_FOCUS_LOSS = "ignore_permanent_focus_loss"
         const val KEY_DEBUG_LOGGING = "debug_logging"
@@ -90,23 +86,23 @@ data class GuardConfig(
 
         val RECOMMENDED_DEFAULTS = GuardConfig()
 
-        val STRICT_DEFAULTS = GuardConfig(
+        val STRICT_REMOTE_DEFAULTS = GuardConfig(
+            suppressRemotePlayingState = true,
             blockRemoteMediaButtons = true,
             blockRemoteTransportControls = true,
-            blockRemoteSkipKeys = false,
+            blockRemoteSkipKeys = true,
             blockMediaButtonBroadcastsWhenRemote = true,
             blockColdStartBroadcasts = true,
-            guardLocalDedicatedPause = true,
             breakOscillationLoops = true,
-            ignoreBecomingNoisyWhileBtConnected = true,
-            ignoreTransientAudioFocusLoss = true,
+            guardLocalDedicatedPause = false,
+            ignoreTransientAudioFocusLoss = false,
             ignorePermanentAudioFocusLoss = false,
         )
 
         fun forPreset(preset: GuardPreset, current: GuardConfig): GuardConfig {
             val base = when (preset) {
                 GuardPreset.RECOMMENDED -> RECOMMENDED_DEFAULTS
-                GuardPreset.STRICT -> STRICT_DEFAULTS
+                GuardPreset.STRICT_REMOTE -> STRICT_REMOTE_DEFAULTS
                 GuardPreset.CUSTOM -> current
             }
             return base.copy(
@@ -127,12 +123,10 @@ data class GuardConfig(
                     prefs.getBoolean(KEY_BLOCK_REMOTE_BROADCASTS, true),
                 blockColdStartBroadcasts =
                     prefs.getBoolean(KEY_BLOCK_COLD_START_BROADCASTS, false),
-                guardLocalDedicatedPause =
-                    prefs.getBoolean(KEY_GUARD_LOCAL_DEDICATED_PAUSE, true),
                 breakOscillationLoops =
                     prefs.getBoolean(KEY_BREAK_OSCILLATION_LOOPS, true),
-                ignoreBecomingNoisyWhileBtConnected =
-                    prefs.getBoolean(KEY_IGNORE_BECOMING_NOISY_BT, true),
+                guardLocalDedicatedPause =
+                    prefs.getBoolean(KEY_GUARD_LOCAL_DEDICATED_PAUSE, false),
                 ignoreTransientAudioFocusLoss =
                     prefs.getBoolean(KEY_IGNORE_TRANSIENT_FOCUS_LOSS, false),
                 ignorePermanentAudioFocusLoss =

@@ -224,19 +224,6 @@ class MultipointGuardPolicy(
         return Decision(false, "allowed_broadcast(remote=$remote)")
     }
 
-    fun shouldBlockBecomingNoisy(
-        bluetoothAudioConnected: Boolean,
-        config: GuardConfig,
-    ): Decision {
-        if (!config.enabled) {
-            return Decision(false, "guard_disabled")
-        }
-        if (config.ignoreBecomingNoisyWhileBtConnected && bluetoothAudioConnected) {
-            return Decision(true, "becoming_noisy_bt_still_connected")
-        }
-        return Decision(false, "allowed_becoming_noisy(bt=$bluetoothAudioConnected)")
-    }
-
     fun shouldIgnoreAudioFocusChange(
         focusChange: Int,
         config: GuardConfig,
