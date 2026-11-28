@@ -30,6 +30,9 @@ class MultipointGuardPolicy(
     private var hasRemoteVolumeProvider: Boolean = false
 
     @Volatile
+    private var hasRemoteNotification: Boolean = false
+
+    @Volatile
     private var playbackState: Int = STATE_NONE
 
     @Volatile
@@ -37,6 +40,9 @@ class MultipointGuardPolicy(
 
     @Volatile
     private var activeLocalTracks: Int = 0
+
+    @Volatile
+    private var systemMusicActive: Boolean = false
 
     @Volatile
     private var lastLocalAudioActiveMs: Long = 0L
@@ -54,12 +60,17 @@ class MultipointGuardPolicy(
         hasRemoteVolumeProvider = false
     }
 
+    fun onRemoteNotificationState(isRemote: Boolean) {
+        hasRemoteNotification = isRemote
+    }
+
     fun onPlaybackStateChanged(state: Int) {
         playbackState = state
     }
 
     fun onSessionDeactivated() {
         hasRemoteVolumeProvider = false
+        hasRemoteNotification = false
         playbackState = STATE_NONE
     }
 
@@ -77,13 +88,14 @@ class MultipointGuardPolicy(
         nowMs: Long,
     ) {
         activeLocalTracks = activeTrackCount.coerceAtLeast(0)
-        if (activeLocalTracks > 0 || (hasAudioFocus && systemMusicActive)) {
+        this.systemMusicActive = systemMusicActive
+        if (activeLocalTracks > 0 || (systemMusicActive && !hasRemoteVolumeProvider && !hasRemoteNotification)) {
             lastLocalAudioActiveMs = nowMs
         }
     }
 
     fun isRemotePlaybackActive(nowMs: Long): Boolean {
-        if (hasRemoteVolumeProvider) {
+        if (hasRemoteVolumeProvider || hasRemoteNotification) {
             return true
         }
         val sessionLooksPlaying =
@@ -91,16 +103,16 @@ class MultipointGuardPolicy(
         if (!sessionLooksPlaying) {
             return false
         }
-        if (activeLocalTracks > 0 || hasAudioFocus) {
+        if (activeLocalTracks > 0 || systemMusicActive) {
             return false
         }
         return (nowMs - lastLocalAudioActiveMs) > localAudioGraceMs
     }
 
     fun isLocallyPlaying(nowMs: Long): Boolean {
-        if (hasRemoteVolumeProvider) return false
+        if (hasRemoteVolumeProvider || hasRemoteNotification) return false
         return activeLocalTracks > 0 ||
-            (playbackState == STATE_PLAYING && (nowMs - lastLocalAudioActiveMs) <= localAudioGraceMs)
+            (playbackState == STATE_PLAYING && (systemMusicActive || (nowMs - lastLocalAudioActiveMs) <= localAudioGraceMs))
     }
 
     fun shouldClampPlaybackStateToPaused(
@@ -118,8 +130,11 @@ class MultipointGuardPolicy(
         if (hasRemoteVolumeProvider) {
             return Decision(true, "clamp_remote_volume_provider")
         }
-        if (activeLocalTracks > 0 || hasAudioFocus) {
-            return Decision(false, "local_audio_or_focus_active")
+        if (hasRemoteNotification) {
+            return Decision(true, "clamp_remote_notification")
+        }
+        if (activeLocalTracks > 0 || systemMusicActive) {
+            return Decision(false, "local_audio_active")
         }
         val silentPastGrace = (nowMs - lastLocalAudioActiveMs) > localAudioGraceMs
         return if (silentPastGrace) {

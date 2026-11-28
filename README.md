@@ -35,8 +35,10 @@ When multipoint Bluetooth headphones are connected to both your phone and your l
 ## Requirements
 
 - Rooted Android 8.1+ (API 27+) device
-- **Vector** (or any Xposed framework supporting `libxposed` API 101/102)
+- **Vector** (or any Xposed framework supporting `libxposed` API 101+ — legacy LSPosed v1.9.x API 93 is not supported)
 - Official Spotify Android app (`com.spotify.music`)
+
+Package ID: `io.github.realmoai.multipointguard`
 
 ---
 

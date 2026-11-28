@@ -1,6 +1,9 @@
 ﻿package realmoai.multipointguard
 
 import android.app.Application
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -9,6 +12,7 @@ import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
 import android.media.AudioTrack
 import android.media.VolumeProvider
 import android.media.session.MediaSession
@@ -26,6 +30,7 @@ import java.lang.reflect.Method
 import java.util.Collections
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.system.exitProcess
 
 /**
  * Vector / libxposed entry point scoped to com.spotify.music.
@@ -53,6 +58,9 @@ class SpotifyGuardModule : XposedModule() {
     private val trackedTracks = Collections.synchronizedMap(WeakHashMap<AudioTrack, Boolean>())
     private val hookedMethods = ConcurrentHashMap.newKeySet<Method>()
 
+    @Volatile
+    private var lastNotifiedRemoteState: Boolean? = null
+
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
         if (key == GuardConfig.KEY_RESTART_NONCE) {
             val nonce = prefs.getLong(GuardConfig.KEY_RESTART_NONCE, 0L)
@@ -60,7 +68,7 @@ class SpotifyGuardModule : XposedModule() {
                 lastRestartNonce = nonce
                 log(Log.INFO, TAG, "Received zero-root restart request (nonce=$nonce), exiting process")
                 Process.killProcess(Process.myPid())
-                return@OnSharedPreferenceChangeListener
+                exitProcess(0)
             }
         }
         config = GuardConfig.fromPreferences(prefs)
@@ -78,6 +86,7 @@ class SpotifyGuardModule : XposedModule() {
 
         loadRemoteConfig()
         hookApplicationCreate(param.classLoader)
+        hookNotificationRemoteState()
         hookMediaSession()
         hookAudioTrack()
         hookAudioManager()
@@ -104,12 +113,77 @@ class SpotifyGuardModule : XposedModule() {
                 val app = chain.thisObject as? Application
                 if (app != null && appContext == null) {
                     appContext = app.applicationContext
-                    audioManager = app.getSystemService(AudioManager::class.java)
+                    val am = app.getSystemService(AudioManager::class.java)
+                    audioManager = am
+                    registerPlaybackCallback(am)
                     hookManifestMediaButtonReceivers(app, classLoader)
                 }
                 result
             }
         }.onFailure { log(Log.WARN, TAG, "Failed hooking Application.onCreate", it) }
+    }
+
+    private fun registerPlaybackCallback(am: AudioManager?) {
+        if (am == null) return
+        runCatching {
+            am.registerAudioPlaybackCallback(
+                object : AudioManager.AudioPlaybackCallback() {
+                    override fun onPlaybackConfigChanged(configs: List<AudioPlaybackConfiguration>) {
+                        refreshLocalAudioSnapshot()
+                    }
+                },
+                null,
+            )
+            debugLog("Registered AudioPlaybackCallback")
+        }.onFailure { log(Log.WARN, TAG, "Failed registering AudioPlaybackCallback", it) }
+    }
+
+    private fun hookNotificationRemoteState() {
+        val notifyMethods = NotificationManager::class.java.declaredMethods.filter { m ->
+            m.name == "notify" && m.parameterTypes.any { it == Notification::class.java }
+        }
+        for (method in notifyMethods) {
+            runCatching {
+                hookOnce(method) { chain ->
+                    val notif = chain.args.firstOrNull { it is Notification } as? Notification
+                    if (notif != null) {
+                        inspectMediaNotification(notif)
+                    }
+                    chain.proceed()
+                }
+            }.onFailure { log(Log.WARN, TAG, "Failed hooking NotificationManager.notify", it) }
+        }
+
+        val startFgMethods = Service::class.java.declaredMethods.filter { m ->
+            m.name == "startForeground" && m.parameterTypes.any { it == Notification::class.java }
+        }
+        for (method in startFgMethods) {
+            runCatching {
+                hookOnce(method) { chain ->
+                    val notif = chain.args.firstOrNull { it is Notification } as? Notification
+                    if (notif != null) {
+                        inspectMediaNotification(notif)
+                    }
+                    chain.proceed()
+                }
+            }.onFailure { log(Log.WARN, TAG, "Failed hooking Service.startForeground", it) }
+        }
+    }
+
+    private fun inspectMediaNotification(notification: Notification) {
+        val extras = notification.extras ?: return
+        val template = extras.getString(Notification.EXTRA_TEMPLATE)
+        val isPlaybackNotif = notification.category == Notification.CATEGORY_TRANSPORT ||
+            template == Notification.MediaStyle::class.java.name
+        if (!isPlaybackNotif) return
+
+        val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim()
+        val isRemote = !subText.isNullOrEmpty()
+        policy.onRemoteNotificationState(isRemote)
+        if (lastNotifiedRemoteState != isRemote) {
+            lastNotifiedRemoteState = isRemote
+            debugLog("Notification -> ${if (isRemote) "REMOTE ($subText)" else "LOCAL"}")
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -452,13 +526,34 @@ class SpotifyGuardModule : XposedModule() {
     }
 
     private fun refreshLocalAudioSnapshot() {
-        val activeCount = synchronized(trackedTracks) {
+        val trackedCount = synchronized(trackedTracks) {
             trackedTracks.keys.count { track ->
                 runCatching { track.playState == AudioTrack.PLAYSTATE_PLAYING }.getOrDefault(false)
             }
         }
+        val activeConfigsCount = runCatching {
+            val am = audioManager ?: return@runCatching 0
+            am.activePlaybackConfigurations.count { cfg ->
+                val isMediaUsage = cfg.audioAttributes.usage == AudioAttributes.USAGE_MEDIA
+                val isSonificationFlags = (cfg.audioAttributes.flags and 0x800) != 0
+                isMediaUsage && !isSonificationFlags && isPlaybackConfigActive(cfg)
+            }
+        }.getOrDefault(0)
         val musicActive = runCatching { audioManager?.isMusicActive == true }.getOrDefault(false)
-        policy.updateLocalAudioSnapshot(activeCount, musicActive, nowMs())
+        policy.updateLocalAudioSnapshot(
+            activeTrackCount = maxOf(trackedCount, activeConfigsCount),
+            systemMusicActive = musicActive,
+            nowMs = nowMs(),
+        )
+    }
+
+    private fun isPlaybackConfigActive(cfg: AudioPlaybackConfiguration): Boolean {
+        return runCatching {
+            val getState = AudioPlaybackConfiguration::class.java.getMethod("getPlayerState")
+            val state = getState.invoke(cfg) as? Int
+            // AudioPlaybackConfiguration.PLAYER_STATE_STARTED == 2
+            state == 2
+        }.getOrDefault(true)
     }
 
     private fun hookOnce(method: Method, block: (io.github.libxposed.api.XposedInterface.Chain) -> Any?) {

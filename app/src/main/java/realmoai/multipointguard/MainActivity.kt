@@ -1,11 +1,20 @@
 ﻿package realmoai.multipointguard
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.ServiceConnection
 import android.content.SharedPreferences
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.IBinder
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
+import android.view.HapticFeedbackConstants
+import android.view.View
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -39,14 +48,19 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -60,13 +74,17 @@ import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
+import top.yukonga.miuix.kmp.basic.PullToRefresh
+import top.yukonga.miuix.kmp.basic.RefreshState
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.TopAppBar
+import top.yukonga.miuix.kmp.basic.rememberPullToRefreshState
 import top.yukonga.miuix.kmp.basic.rememberTopAppBarState
 import top.yukonga.miuix.kmp.icon.MiuixIcons
+import top.yukonga.miuix.kmp.icon.basic.ArrowRight
 import top.yukonga.miuix.kmp.icon.extended.Refresh
 import top.yukonga.miuix.kmp.overlay.OverlayDialog
 import top.yukonga.miuix.kmp.preference.ArrowPreference
@@ -75,6 +93,8 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.darkColorScheme
 import top.yukonga.miuix.kmp.theme.lightColorScheme
+import top.yukonga.miuix.kmp.utils.LocalOverScrollState
+import top.yukonga.miuix.kmp.utils.PressFeedbackType
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 
 class MainActivity : ComponentActivity() {
@@ -100,6 +120,7 @@ private enum class ModuleHealth {
 @Composable
 private fun MultipointGuardScreen() {
     val context = LocalContext.current
+    val view = LocalView.current
     val haptic = LocalHapticFeedback.current
     val coroutineScope = rememberCoroutineScope()
 
@@ -111,7 +132,10 @@ private fun MultipointGuardScreen() {
 
     var showRestartFallbackDialog by remember { mutableStateOf(false) }
     var showResetDialog by remember { mutableStateOf(false) }
+    var showGithubDialog by remember { mutableStateOf(false) }
+    var showMoaiDialog by remember { mutableStateOf(false) }
     var isRestarting by remember { mutableStateOf(false) }
+    var isRefreshing by remember { mutableStateOf(false) }
 
     fun refreshServiceState(s: XposedService?) {
         if (s == null) {
@@ -147,7 +171,7 @@ private fun MultipointGuardScreen() {
         onDispose { GuardApp.removeServiceStateListener(listener) }
     }
 
-    // Periodically refresh runningTargets while screen is open so Hero Card updates after Spotify restarts
+    // Periodically refresh runningTargets while screen is open
     LaunchedEffect(currentService, isScoped) {
         while (currentService != null && isScoped) {
             refreshServiceState(currentService)
@@ -171,32 +195,48 @@ private fun MultipointGuardScreen() {
 
     fun triggerSmartRestart() {
         if (isRestarting) return
-        haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+        triggerThudHaptic(context, view)
         isRestarting = true
         coroutineScope.launch {
-            val result = performSmartSpotifyRestart(
+            val result = performSilentSpotifyRestart(
                 context = context,
                 isHookedInProcess = hookedProcessInfo != null,
                 remotePrefs = prefs,
             )
+            delay(500L)
+            refreshServiceState(currentService)
             isRestarting = false
             when (result) {
-                RestartResult.IN_PROCESS -> {
-                    Toast.makeText(context, "Spotify restarted seamlessly", Toast.LENGTH_SHORT).show()
+                RestartResult.ROOT_SILENT -> {
+                    Toast.makeText(context, "Spotify restarted in background", Toast.LENGTH_SHORT).show()
                 }
-                RestartResult.ROOT_SU -> {
-                    Toast.makeText(context, "Spotify force-stopped and relaunched", Toast.LENGTH_SHORT).show()
+                RestartResult.IN_PROCESS_SILENT -> {
+                    Toast.makeText(context, "Spotify restarted in background", Toast.LENGTH_SHORT).show()
+                }
+                RestartResult.IN_PROCESS_STOPPED -> {
+                    Toast.makeText(
+                        context,
+                        "Spotify stopped. Open Spotify once or grant root in KernelSU for background auto-wake.",
+                        Toast.LENGTH_LONG,
+                    ).show()
                 }
                 RestartResult.NEEDS_MANUAL -> {
                     showRestartFallbackDialog = true
                 }
             }
-            delay(800L)
-            refreshServiceState(currentService)
         }
     }
 
     val scrollBehavior = MiuixScrollBehavior(rememberTopAppBarState())
+    val pullToRefreshState = rememberPullToRefreshState()
+
+    // Heavy thud when pull-to-refresh crosses trigger threshold
+    LaunchedEffect(pullToRefreshState.refreshState) {
+        if (pullToRefreshState.refreshState == RefreshState.ThresholdReached) {
+            triggerThudHaptic(context, view)
+        }
+    }
+
     val scopeCallback = remember {
         object : XposedService.OnScopeEventListener {
             override fun onScopeRequestApproved(approved: List<String>) {
@@ -235,320 +275,478 @@ private fun MultipointGuardScreen() {
         val controlsEnabled = prefs != null
         val presets = remember { GuardPreset.entries }
         val currentPresetIndex = presets.indexOf(config.detectPreset()).coerceAtLeast(0)
+        val overScrollState = LocalOverScrollState.current
 
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .overScrollVertical()
-                .nestedScroll(scrollBehavior.nestedScrollConnection),
-            contentPadding = PaddingValues(
-                top = innerPadding.calculateTopPadding() + 8.dp,
-                bottom = innerPadding.calculateBottomPadding() + 28.dp,
-            ),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+        val edgeHapticConnection = remember(context, view, pullToRefreshState) {
+            object : NestedScrollConnection {
+                private var lastThudMs = 0L
+                private var armedTop = true
+                private var armedBottom = true
+
+                override fun onPostScroll(
+                    consumed: Offset,
+                    available: Offset,
+                    source: NestedScrollSource,
+                ): Offset {
+                    if (consumed.y != 0f) {
+                        if (consumed.y > 0f) armedBottom = true
+                        if (consumed.y < 0f) armedTop = true
+                    }
+                    if (available.y > 2f && armedTop && pullToRefreshState.refreshState == RefreshState.Idle) {
+                        armedTop = false
+                        fireDebouncedThud()
+                    } else if (available.y < -2f && armedBottom) {
+                        armedBottom = false
+                        fireDebouncedThud()
+                    }
+                    return Offset.Zero
+                }
+
+                override suspend fun onPostFling(
+                    consumed: androidx.compose.ui.unit.Velocity,
+                    available: androidx.compose.ui.unit.Velocity,
+                ): androidx.compose.ui.unit.Velocity {
+                    armedTop = true
+                    armedBottom = true
+                    return androidx.compose.ui.unit.Velocity.Zero
+                }
+
+                private fun fireDebouncedThud() {
+                    val now = System.currentTimeMillis()
+                    if (now - lastThudMs > 280L) {
+                        lastThudMs = now
+                        triggerThudHaptic(context, view)
+                    }
+                }
+            }
+        }
+
+        // Also fire thud when Miuix overscroll state flips active (catches rubber-band bounce)
+        LaunchedEffect(overScrollState) {
+            var prevActive = false
+            snapshotFlow { overScrollState.isOverScrollActive }
+                .collect { active ->
+                    if (active && !prevActive && pullToRefreshState.refreshState == RefreshState.Idle) {
+                        triggerThudHaptic(context, view)
+                    }
+                    prevActive = active
+                }
+        }
+
+        PullToRefresh(
+            isRefreshing = isRefreshing,
+            onRefresh = {
+                isRefreshing = true
+                coroutineScope.launch {
+                    refreshServiceState(currentService)
+                    delay(450L)
+                    isRefreshing = false
+                }
+            },
+            pullToRefreshState = pullToRefreshState,
+            topAppBarScrollBehavior = scrollBehavior,
+            contentPadding = innerPadding,
         ) {
-            // 1. Live Status Hero Card
-            item {
-                StatusHeroCard(
-                    health = health,
-                    service = currentService,
-                    hookedProcess = hookedProcessInfo,
-                    isRestarting = isRestarting,
-                    onRequestScope = {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .overScrollVertical()
+                    .nestedScroll(edgeHapticConnection)
+                    .nestedScroll(scrollBehavior.nestedScrollConnection),
+                contentPadding = PaddingValues(
+                    top = innerPadding.calculateTopPadding() + 8.dp,
+                    bottom = innerPadding.calculateBottomPadding() + 28.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                // 1. Live Status Hero Card
+                item {
+                    StatusHeroCard(
+                        health = health,
+                        service = currentService,
+                        hookedProcess = hookedProcessInfo,
+                        isRestarting = isRestarting,
+                        onRequestScope = {
+                            triggerThudHaptic(context, view)
+                            currentService?.requestScope(listOf(GuardConfig.SPOTIFY_PACKAGE), scopeCallback)
+                        },
+                        onRestartSpotify = { triggerSmartRestart() },
+                    )
+                }
+
+                // 2. General & Quick Preset
+                item {
+                    SmallTitle(text = "General")
+                    Card(modifier = Modifier.padding(horizontal = 12.dp)) {
+                        SwitchPreference(
+                            title = "Enable Multipoint Guard",
+                            summary = if (controlsEnabled) {
+                                "Changes sync live to Spotify with no restart required"
+                            } else {
+                                "Enable this module in Vector Manager to unlock settings"
+                            },
+                            checked = config.enabled,
+                            enabled = controlsEnabled,
+                            onCheckedChange = { checked ->
+                                haptic.performHapticFeedback(
+                                    if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
+                                )
+                                updateConfig { it.copy(enabled = checked) }
+                            },
+                        )
+                        OverlayDropdownPreference(
+                            title = "Protection Preset",
+                            summary = "Quickly switch between safe defaults and strict remote blocking",
+                            items = presets.map { it.label },
+                            selectedIndex = currentPresetIndex,
+                            enabled = controlsEnabled && config.enabled,
+                            onSelectedIndexChange = { idx ->
+                                val chosen = presets.getOrNull(idx) ?: return@OverlayDropdownPreference
+                                if (chosen != GuardPreset.CUSTOM) {
+                                    updateConfig { GuardConfig.forPreset(chosen, it) }
+                                }
+                            },
+                        )
+                    }
+                }
+
+                // 3. Remote Playback (Spotify Connect)
+                item {
+                    AnimatedVisibility(
+                        visible = config.enabled,
+                        enter = fadeIn() + expandVertically(),
+                        exit = fadeOut() + shrinkVertically(),
+                    ) {
+                        Column {
+                            SmallTitle(text = "Remote Playback (Spotify Connect)")
+                            Card(modifier = Modifier.padding(horizontal = 12.dp)) {
+                                SwitchPreference(
+                                    title = "Hide Remote 'Playing' State from Bluetooth",
+                                    summary = "Clamp MediaSession STATE_PLAYING to PAUSED while playing on your laptop so Bluetooth AVRCP never tricks multipoint headphones into pausing your laptop",
+                                    checked = config.suppressRemotePlayingState,
+                                    enabled = controlsEnabled,
+                                    onCheckedChange = { checked ->
+                                        haptic.performHapticFeedback(
+                                            if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
+                                        )
+                                        updateConfig { it.copy(suppressRemotePlayingState = checked) }
+                                    },
+                                )
+                                SwitchPreference(
+                                    title = "Block Bluetooth Play/Pause Keys",
+                                    summary = "Drop PLAY, PAUSE, PLAY_PAUSE, STOP, and HEADSETHOOK keys on your phone while playing on another device",
+                                    checked = config.blockRemoteMediaButtons,
+                                    enabled = controlsEnabled,
+                                    onCheckedChange = { checked ->
+                                        haptic.performHapticFeedback(
+                                            if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
+                                        )
+                                        updateConfig { it.copy(blockRemoteMediaButtons = checked) }
+                                    },
+                                )
+                                SwitchPreference(
+                                    title = "Block Transport Play/Pause Callbacks",
+                                    summary = "Also drop MediaSession onPause/onPlay/onStop during remote playback (in-app Spotify controls still work)",
+                                    checked = config.blockRemoteTransportControls,
+                                    enabled = controlsEnabled,
+                                    onCheckedChange = { checked ->
+                                        haptic.performHapticFeedback(
+                                            if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
+                                        )
+                                        updateConfig { it.copy(blockRemoteTransportControls = checked) }
+                                    },
+                                )
+                                SwitchPreference(
+                                    title = "Block Next / Previous Keys",
+                                    summary = "Also swallow track skip controls on your phone while playing remotely",
+                                    checked = config.blockRemoteSkipKeys,
+                                    enabled = controlsEnabled,
+                                    onCheckedChange = { checked ->
+                                        haptic.performHapticFeedback(
+                                            if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
+                                        )
+                                        updateConfig { it.copy(blockRemoteSkipKeys = checked) }
+                                    },
+                                )
+                                SwitchPreference(
+                                    title = "Block Remote MediaButton Broadcasts",
+                                    summary = "Drop manifest MediaButtonReceiver broadcasts while Spotify Connect is active on another device",
+                                    checked = config.blockMediaButtonBroadcastsWhenRemote,
+                                    enabled = controlsEnabled,
+                                    onCheckedChange = { checked ->
+                                        haptic.performHapticFeedback(
+                                            if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
+                                        )
+                                        updateConfig { it.copy(blockMediaButtonBroadcastsWhenRemote = checked) }
+                                    },
+                                )
+                                SwitchPreference(
+                                    title = "Block Cold-Start Media Wakeups",
+                                    summary = "Stop Bluetooth buttons from waking Spotify when completely stopped or idle",
+                                    checked = config.blockColdStartBroadcasts,
+                                    enabled = controlsEnabled,
+                                    onCheckedChange = { checked ->
+                                        haptic.performHapticFeedback(
+                                            if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
+                                        )
+                                        updateConfig { it.copy(blockColdStartBroadcasts = checked) }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 4. Local Playback (Advanced / Opt-In)
+                item {
+                    AnimatedVisibility(
+                        visible = config.enabled,
+                        enter = fadeIn() + expandVertically(),
+                        exit = fadeOut() + shrinkVertically(),
+                    ) {
+                        Column {
+                            SmallTitle(text = "Local Playback (Advanced / Opt-In)")
+                            Card(modifier = Modifier.padding(horizontal = 12.dp)) {
+                                SwitchPreference(
+                                    title = "Break Pause/Resume Oscillation Loops",
+                                    summary = "Detect rapid opposing Play/Pause ping-ponging (<2.5s) and dampen commands for 3s without blocking normal single pauses",
+                                    checked = config.breakOscillationLoops,
+                                    enabled = controlsEnabled,
+                                    onCheckedChange = { checked ->
+                                        haptic.performHapticFeedback(
+                                            if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
+                                        )
+                                        updateConfig { it.copy(breakOscillationLoops = checked) }
+                                    },
+                                )
+                                SwitchPreference(
+                                    title = "Ignore Dedicated PAUSE Key",
+                                    summary = "Warning: drops KEYCODE_MEDIA_PAUSE locally \u2014 may prevent in-ear detection or putting earbuds in the case from pausing Spotify",
+                                    checked = config.guardLocalDedicatedPause,
+                                    enabled = controlsEnabled,
+                                    onCheckedChange = { checked ->
+                                        haptic.performHapticFeedback(
+                                            if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
+                                        )
+                                        updateConfig { it.copy(guardLocalDedicatedPause = checked) }
+                                    },
+                                )
+                                SwitchPreference(
+                                    title = "Ignore Transient Audio Focus Loss",
+                                    summary = "Warning: Spotify will keep playing over Instagram Reels, YouTube Shorts, and voice notes",
+                                    checked = config.ignoreTransientAudioFocusLoss,
+                                    enabled = controlsEnabled,
+                                    onCheckedChange = { checked ->
+                                        haptic.performHapticFeedback(
+                                            if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
+                                        )
+                                        updateConfig { it.copy(ignoreTransientAudioFocusLoss = checked) }
+                                    },
+                                )
+                                SwitchPreference(
+                                    title = "Ignore Permanent Audio Focus Loss",
+                                    summary = "Warning: Spotify will play simultaneously over YouTube and other media apps",
+                                    checked = config.ignorePermanentAudioFocusLoss,
+                                    enabled = controlsEnabled,
+                                    onCheckedChange = { checked ->
+                                        haptic.performHapticFeedback(
+                                            if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
+                                        )
+                                        updateConfig { it.copy(ignorePermanentAudioFocusLoss = checked) }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 5. Diagnostics
+                item {
+                    SmallTitle(text = "Diagnostics")
+                    Card(modifier = Modifier.padding(horizontal = 12.dp)) {
+                        SwitchPreference(
+                            title = "Verbose Xposed Logs",
+                            summary = "Log intercepted commands and remote/local state changes to Vector Manager logs",
+                            checked = config.debugLogging,
+                            enabled = controlsEnabled,
+                            onCheckedChange = { checked ->
+                                haptic.performHapticFeedback(
+                                    if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
+                                )
+                                updateConfig { it.copy(debugLogging = checked) }
+                            },
+                        )
+                        ArrowPreference(
+                            title = "Reset to Recommended Defaults",
+                            summary = "Restore all protection switches to their default multipoint configuration",
+                            enabled = controlsEnabled,
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+                                showResetDialog = true
+                            },
+                        )
+                    }
+                }
+
+                // 6. About (clickable + long-pressable Miuix Card)
+                item {
+                    SmallTitle(text = "About")
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp),
+                        pressFeedbackType = PressFeedbackType.Sink,
+                        showIndication = true,
+                        onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
+                            showGithubDialog = true
+                        },
+                        onLongPress = {
+                            triggerThudHaptic(context, view)
+                            showMoaiDialog = true
+                        },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Spotify Multipoint Guard",
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MiuixTheme.colorScheme.onSurface,
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "v${BuildConfig.VERSION_NAME} \u2022 libxposed API 101/102 \u2022 Open Source",
+                                    fontSize = 14.sp,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Icon(
+                                imageVector = MiuixIcons.Basic.ArrowRight,
+                                contentDescription = null,
+                                tint = MiuixTheme.colorScheme.onSurfaceVariantActions,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // All OverlayDialogs MUST live inside Scaffold so they connect to MiuixPopupHost!
+        OverlayDialog(
+            show = showRestartFallbackDialog,
+            title = "Restart Spotify Manually",
+            summary = "Spotify isn't hooked yet, and Multipoint Guard doesn't have root (su) access. Grant root in KernelSU/Magisk for 1-tap background restarts, or force-stop Spotify once in App Info.",
+            onDismissRequest = { showRestartFallbackDialog = false },
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                TextButton(
+                    text = "Cancel",
+                    onClick = { showRestartFallbackDialog = false },
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    text = "Open App Info",
+                    onClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.Confirm)
-                        currentService?.requestScope(listOf(GuardConfig.SPOTIFY_PACKAGE), scopeCallback)
+                        showRestartFallbackDialog = false
+                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.fromParts("package", GuardConfig.SPOTIFY_PACKAGE, null)
+                        }
+                        context.startActivity(intent)
                     },
-                    onRestartSpotify = { triggerSmartRestart() },
+                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                    modifier = Modifier.weight(1f),
                 )
             }
+        }
 
-            // 2. General & Quick Preset
-            item {
-                SmallTitle(text = "General")
-                Card(modifier = Modifier.padding(horizontal = 12.dp)) {
-                    SwitchPreference(
-                        title = "Enable Multipoint Guard",
-                        summary = if (controlsEnabled) {
-                            "Changes sync live to Spotify with no restart required"
-                        } else {
-                            "Enable this module in Vector Manager to unlock settings"
-                        },
-                        checked = config.enabled,
-                        enabled = controlsEnabled,
-                        onCheckedChange = { checked ->
-                            haptic.performHapticFeedback(
-                                if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
-                            )
-                            updateConfig { it.copy(enabled = checked) }
-                        },
-                    )
-                    OverlayDropdownPreference(
-                        title = "Protection Preset",
-                        summary = "Quickly switch between balanced and aggressive multipoint protection",
-                        items = presets.map { it.label },
-                        selectedIndex = currentPresetIndex,
-                        enabled = controlsEnabled && config.enabled,
-                        onSelectedIndexChange = { idx ->
-                            val chosen = presets.getOrNull(idx) ?: return@OverlayDropdownPreference
-                            if (chosen != GuardPreset.CUSTOM) {
-                                updateConfig { GuardConfig.forPreset(chosen, it) }
-                            }
-                        },
-                    )
-                }
-            }
-
-            // 3. Remote Playback (Spotify Connect)
-            item {
-                AnimatedVisibility(
-                    visible = config.enabled,
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically(),
-                ) {
-                    Column {
-                        SmallTitle(text = "Remote Playback (Spotify Connect)")
-                        Card(modifier = Modifier.padding(horizontal = 12.dp)) {
-                            SwitchPreference(
-                                title = "Hide Remote 'Playing' State from Bluetooth",
-                                summary = "Clamp MediaSession STATE_PLAYING to PAUSED while playing on your laptop so Bluetooth AVRCP never tricks multipoint headphones into pausing your laptop",
-                                checked = config.suppressRemotePlayingState,
-                                enabled = controlsEnabled,
-                                onCheckedChange = { checked ->
-                                    haptic.performHapticFeedback(
-                                        if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
-                                    )
-                                    updateConfig { it.copy(suppressRemotePlayingState = checked) }
-                                },
-                            )
-                            SwitchPreference(
-                                title = "Block Bluetooth Play/Pause Keys",
-                                summary = "Drop PLAY, PAUSE, PLAY_PAUSE, STOP, and HEADSETHOOK keys on your phone while playing on your laptop",
-                                checked = config.blockRemoteMediaButtons,
-                                enabled = controlsEnabled,
-                                onCheckedChange = { checked ->
-                                    haptic.performHapticFeedback(
-                                        if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
-                                    )
-                                    updateConfig { it.copy(blockRemoteMediaButtons = checked) }
-                                },
-                            )
-                            SwitchPreference(
-                                title = "Block Transport Play/Pause Callbacks",
-                                summary = "Also drop MediaSession onPause/onPlay/onStop during remote playback (in-app Spotify controls still work)",
-                                checked = config.blockRemoteTransportControls,
-                                enabled = controlsEnabled,
-                                onCheckedChange = { checked ->
-                                    haptic.performHapticFeedback(
-                                        if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
-                                    )
-                                    updateConfig { it.copy(blockRemoteTransportControls = checked) }
-                                },
-                            )
-                            SwitchPreference(
-                                title = "Block Next / Previous Keys",
-                                summary = "Also swallow track skip controls on your phone while playing remotely",
-                                checked = config.blockRemoteSkipKeys,
-                                enabled = controlsEnabled,
-                                onCheckedChange = { checked ->
-                                    haptic.performHapticFeedback(
-                                        if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
-                                    )
-                                    updateConfig { it.copy(blockRemoteSkipKeys = checked) }
-                                },
-                            )
-                            SwitchPreference(
-                                title = "Block Remote MediaButton Broadcasts",
-                                summary = "Drop manifest MediaButtonReceiver broadcasts while Spotify Connect is active on another device",
-                                checked = config.blockMediaButtonBroadcastsWhenRemote,
-                                enabled = controlsEnabled,
-                                onCheckedChange = { checked ->
-                                    haptic.performHapticFeedback(
-                                        if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
-                                    )
-                                    updateConfig { it.copy(blockMediaButtonBroadcastsWhenRemote = checked) }
-                                },
-                            )
-                            SwitchPreference(
-                                title = "Block Cold-Start Media Wakeups",
-                                summary = "Stop Bluetooth buttons from waking Spotify when completely stopped or idle",
-                                checked = config.blockColdStartBroadcasts,
-                                enabled = controlsEnabled,
-                                onCheckedChange = { checked ->
-                                    haptic.performHapticFeedback(
-                                        if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
-                                    )
-                                    updateConfig { it.copy(blockColdStartBroadcasts = checked) }
-                                },
+        OverlayDialog(
+            show = showGithubDialog,
+            title = "Open GitHub Repository?",
+            summary = "Visit realMoai/spotify-multipoint-guard on GitHub to view the source code, report issues, or check for new releases.",
+            onDismissRequest = { showGithubDialog = false },
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                TextButton(
+                    text = "Cancel",
+                    onClick = { showGithubDialog = false },
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    text = "Open GitHub",
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+                        showGithubDialog = false
+                        runCatching {
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(GITHUB_REPO_URL)),
                             )
                         }
-                    }
-                }
-            }
-
-            // 4. Local Playback (On Phone)
-            item {
-                AnimatedVisibility(
-                    visible = config.enabled,
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically(),
-                ) {
-                    Column {
-                        SmallTitle(text = "Local Playback (Advanced / Opt-In)")
-                        Card(modifier = Modifier.padding(horizontal = 12.dp)) {
-                            SwitchPreference(
-                                title = "Break Pause/Resume Oscillation Loops",
-                                summary = "Detect rapid opposing Play/Pause ping-ponging (<2.5s) and dampen commands for 3s without blocking normal single pauses",
-                                checked = config.breakOscillationLoops,
-                                enabled = controlsEnabled,
-                                onCheckedChange = { checked ->
-                                    haptic.performHapticFeedback(
-                                        if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
-                                    )
-                                    updateConfig { it.copy(breakOscillationLoops = checked) }
-                                },
-                            )
-                            SwitchPreference(
-                                title = "Ignore Dedicated PAUSE Key",
-                                summary = "Warning: drops KEYCODE_MEDIA_PAUSE locally—may prevent in-ear detection or putting earbuds in the case from pausing Spotify",
-                                checked = config.guardLocalDedicatedPause,
-                                enabled = controlsEnabled,
-                                onCheckedChange = { checked ->
-                                    haptic.performHapticFeedback(
-                                        if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
-                                    )
-                                    updateConfig { it.copy(guardLocalDedicatedPause = checked) }
-                                },
-                            )
-                            SwitchPreference(
-                                title = "Ignore Transient Audio Focus Loss",
-                                summary = "Warning: Spotify will keep playing over Instagram Reels, YouTube Shorts, and voice notes",
-                                checked = config.ignoreTransientAudioFocusLoss,
-                                enabled = controlsEnabled,
-                                onCheckedChange = { checked ->
-                                    haptic.performHapticFeedback(
-                                        if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
-                                    )
-                                    updateConfig { it.copy(ignoreTransientAudioFocusLoss = checked) }
-                                },
-                            )
-                            SwitchPreference(
-                                title = "Ignore Permanent Audio Focus Loss",
-                                summary = "Warning: Spotify will play simultaneously over YouTube and other media apps",
-                                checked = config.ignorePermanentAudioFocusLoss,
-                                enabled = controlsEnabled,
-                                onCheckedChange = { checked ->
-                                    haptic.performHapticFeedback(
-                                        if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
-                                    )
-                                    updateConfig { it.copy(ignorePermanentAudioFocusLoss = checked) }
-                                },
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 5. Diagnostics & About
-            item {
-                SmallTitle(text = "Diagnostics & About")
-                Card(modifier = Modifier.padding(horizontal = 12.dp)) {
-                    SwitchPreference(
-                        title = "Verbose Xposed Logs",
-                        summary = "Log intercepted commands and remote/local state changes to Vector Manager logs",
-                        checked = config.debugLogging,
-                        enabled = controlsEnabled,
-                        onCheckedChange = { checked ->
-                            haptic.performHapticFeedback(
-                                if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
-                            )
-                            updateConfig { it.copy(debugLogging = checked) }
-                        },
-                    )
-                    ArrowPreference(
-                        title = "Reset to Recommended Defaults",
-                        summary = "Restore all protection switches to their default multipoint configuration",
-                        enabled = controlsEnabled,
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
-                            showResetDialog = true
-                        },
-                    )
-                    ArrowPreference(
-                        title = "Spotify Multipoint Guard",
-                        summary = "v${BuildConfig.VERSION_NAME} â€¢ libxposed API 101/102 â€¢ Open Source",
-                        onClick = {
-                            haptic.performHapticFeedback(HapticFeedbackType.ContextClick)
-                            Toast.makeText(
-                                context,
-                                "Spotify Multipoint Guard v${BuildConfig.VERSION_NAME}",
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                        },
-                    )
-                }
+                    },
+                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
-    }
 
-    // Tier-3 Restart Fallback Dialog (never unexpectedly yanks user into App Info)
-    OverlayDialog(
-        show = showRestartFallbackDialog,
-        title = "Force-Stop Spotify Once",
-        summary = "Spotify isn't hooked yet, and this app doesn't have root (su) permission to force-stop it. Force-stop Spotify once from App Infoâ€”after that, restarts work automatically with zero root.",
-        onDismissRequest = { showRestartFallbackDialog = false },
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        OverlayDialog(
+            show = showMoaiDialog,
+            title = "\uD83D\uDDFF Certified Moai Moment",
+            summary = "Your earbuds tried to pause Spotify 420 times while you read this.\n\nNo headphones were harmed. Only AVRCP packets.",
+            onDismissRequest = { showMoaiDialog = false },
         ) {
             TextButton(
-                text = "Cancel",
-                onClick = { showRestartFallbackDialog = false },
-                modifier = Modifier.weight(1f),
-            )
-            TextButton(
-                text = "Open App Info",
+                text = "\uD83D\uDDFF Respect",
                 onClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.Confirm)
-                    showRestartFallbackDialog = false
-                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                        data = Uri.fromParts("package", GuardConfig.SPOTIFY_PACKAGE, null)
-                    }
-                    context.startActivity(intent)
+                    showMoaiDialog = false
                 },
                 colors = ButtonDefaults.textButtonColorsPrimary(),
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.fillMaxWidth(),
             )
         }
-    }
 
-    // Reset Defaults Confirmation Dialog
-    OverlayDialog(
-        show = showResetDialog,
-        title = "Reset Settings?",
-        summary = "Restore all remote and local multipoint guard switches to the Recommended defaults?",
-        onDismissRequest = { showResetDialog = false },
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        OverlayDialog(
+            show = showResetDialog,
+            title = "Reset Settings?",
+            summary = "Restore all remote and local multipoint guard switches to the Recommended defaults?",
+            onDismissRequest = { showResetDialog = false },
         ) {
-            TextButton(
-                text = "Cancel",
-                onClick = { showResetDialog = false },
-                modifier = Modifier.weight(1f),
-            )
-            TextButton(
-                text = "Reset",
-                onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.Confirm)
-                    showResetDialog = false
-                    updateConfig { GuardConfig.RECOMMENDED_DEFAULTS }
-                    Toast.makeText(context, "Restored recommended defaults", Toast.LENGTH_SHORT).show()
-                },
-                colors = ButtonDefaults.textButtonColorsPrimary(),
-                modifier = Modifier.weight(1f),
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                TextButton(
+                    text = "Cancel",
+                    onClick = { showResetDialog = false },
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    text = "Reset",
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+                        showResetDialog = false
+                        updateConfig { GuardConfig.RECOMMENDED_DEFAULTS }
+                        Toast.makeText(context, "Restored recommended defaults", Toast.LENGTH_SHORT).show()
+                    },
+                    colors = ButtonDefaults.textButtonColorsPrimary(),
+                    modifier = Modifier.weight(1f),
+                )
+            }
         }
     }
 }
@@ -575,7 +773,7 @@ private fun StatusHeroCard(
     }
     val subtitle = when (health) {
         ModuleHealth.HOOKED ->
-            "${service?.frameworkName ?: "Vector"} (API ${service?.apiVersion ?: "?"}) â€¢ Hooked $hookedProcess"
+            "${service?.frameworkName ?: "Vector"} (API ${service?.apiVersion ?: "?"}) \u2022 Hooked $hookedProcess"
         ModuleHealth.NEEDS_RESTART ->
             "${service?.frameworkName ?: "Vector"} scoped to com.spotify.music, waiting for Spotify process"
         ModuleHealth.UNSCOPED ->
@@ -584,8 +782,16 @@ private fun StatusHeroCard(
             "Enable Spotify Multipoint Guard in Vector Manager and scope com.spotify.music"
     }
 
-    Card(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
-        Column(modifier = Modifier.padding(16.dp)) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
@@ -619,7 +825,7 @@ private fun StatusHeroCard(
             } else if (health == ModuleHealth.NEEDS_RESTART) {
                 Spacer(modifier = Modifier.height(14.dp))
                 TextButton(
-                    text = if (isRestarting) "Restarting Spotifyâ€¦" else "Restart Spotify",
+                    text = if (isRestarting) "Restarting Spotify\u2026" else "Restart Spotify",
                     onClick = onRestartSpotify,
                     enabled = !isRestarting,
                     colors = ButtonDefaults.textButtonColorsPrimary(),
@@ -630,51 +836,97 @@ private fun StatusHeroCard(
     }
 }
 
+private const val GITHUB_REPO_URL = "https://github.com/realMoai/spotify-multipoint-guard"
+
 private enum class RestartResult {
-    IN_PROCESS,
-    ROOT_SU,
+    ROOT_SILENT,
+    IN_PROCESS_SILENT,
+    IN_PROCESS_STOPPED,
     NEEDS_MANUAL,
 }
 
-private suspend fun performSmartSpotifyRestart(
+private suspend fun performSilentSpotifyRestart(
     context: Context,
     isHookedInProcess: Boolean,
     remotePrefs: SharedPreferences?,
 ): RestartResult {
-    // Tier 1: Zero-root in-process self-restart via remotePreferences nonce
+    // Tier 1: Root force-stop + silent background service warmup (stays inside Multipoint Guard)
+    val suRestartOk = withContext(Dispatchers.IO) {
+        runCatching {
+            val stopProc = ProcessBuilder("su", "-c", "am force-stop ${GuardConfig.SPOTIFY_PACKAGE}")
+                .redirectErrorStream(true)
+                .start()
+            if (stopProc.waitFor() != 0) return@runCatching false
+
+            val wakeProc = ProcessBuilder(
+                "su",
+                "-c",
+                "am start-service -a com.spotify.music.ACTION_ALARM_WARMUP -n com.spotify.music/.alarmlauncher.SpotifyAlarmLauncherService",
+            )
+                .redirectErrorStream(true)
+                .start()
+            wakeProc.waitFor()
+            true
+        }.getOrDefault(false)
+    }
+
+    if (suRestartOk) {
+        return RestartResult.ROOT_SILENT
+    }
+
+    // Tier 2: Zero-root in-process self-kill + attempt silent service bind (no Activity popup!)
     if (isHookedInProcess && remotePrefs != null) {
         remotePrefs.edit()
             .putLong(GuardConfig.KEY_RESTART_NONCE, System.currentTimeMillis())
             .apply()
-        delay(350L)
-        launchSpotify(context)
-        return RestartResult.IN_PROCESS
+        delay(500L)
+        val boundSilently = wakeSpotifySilentlyViaBind(context)
+        return if (boundSilently) {
+            RestartResult.IN_PROCESS_SILENT
+        } else {
+            RestartResult.IN_PROCESS_STOPPED
+        }
     }
 
-    // Tier 2: Try root force-stop (works immediately on Magisk or whitelisted KernelSU/APatch)
-    val suOk = withContext(Dispatchers.IO) {
-        runCatching {
-            val proc = ProcessBuilder("su", "-c", "am force-stop ${GuardConfig.SPOTIFY_PACKAGE}")
-                .redirectErrorStream(true)
-                .start()
-            proc.waitFor() == 0
-        }.getOrDefault(false)
-    }
-
-    if (suOk) {
-        delay(250L)
-        launchSpotify(context)
-        return RestartResult.ROOT_SU
-    }
-
-    // Tier 3: Show clean Miuix dialog instead of yanking user into App Info
     return RestartResult.NEEDS_MANUAL
 }
 
-private fun launchSpotify(context: Context) {
-    val launch = context.packageManager.getLaunchIntentForPackage(GuardConfig.SPOTIFY_PACKAGE)
-    if (launch != null) {
-        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(launch)
+private suspend fun wakeSpotifySilentlyViaBind(context: Context): Boolean {
+    val intent = Intent("com.spotify.mobile.appprotocol.action.BIND_PROTOCOL_SERVICE").apply {
+        setPackage(GuardConfig.SPOTIFY_PACKAGE)
+    }
+    val conn = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {}
+        override fun onServiceDisconnected(name: ComponentName?) {}
+    }
+    val bound = runCatching {
+        context.bindService(intent, conn, Context.BIND_AUTO_CREATE)
+    }.getOrDefault(false)
+    if (bound) {
+        delay(900L)
+        runCatching { context.unbindService(conn) }
+    }
+    return bound
+}
+
+@Suppress("DEPRECATION")
+private fun triggerThudHaptic(context: Context, view: View) {
+    val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        context.getSystemService(VibratorManager::class.java)?.defaultVibrator
+    } else {
+        context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+    }
+    if (vibrator?.hasVibrator() == true) {
+        val effect = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && vibrator.hasAmplitudeControl() ->
+                VibrationEffect.createOneShot(14L, 120)
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK)
+            else ->
+                VibrationEffect.createOneShot(16L, 140)
+        }
+        runCatching { vibrator.vibrate(effect) }
+    } else {
+        view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
     }
 }
