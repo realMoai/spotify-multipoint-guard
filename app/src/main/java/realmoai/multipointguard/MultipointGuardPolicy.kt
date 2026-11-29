@@ -89,13 +89,22 @@ class MultipointGuardPolicy(
     ) {
         activeLocalTracks = activeTrackCount.coerceAtLeast(0)
         this.systemMusicActive = systemMusicActive
-        if (activeLocalTracks > 0 || (systemMusicActive && !hasRemoteVolumeProvider && !hasRemoteNotification)) {
+        if (activeLocalTracks > 0) {
+            hasRemoteNotification = false
+            lastLocalAudioActiveMs = nowMs
+        } else if (systemMusicActive && !hasRemoteVolumeProvider && !hasRemoteNotification) {
             lastLocalAudioActiveMs = nowMs
         }
     }
 
     fun isRemotePlaybackActive(nowMs: Long): Boolean {
-        if (hasRemoteVolumeProvider || hasRemoteNotification) {
+        if (hasRemoteVolumeProvider) {
+            return true
+        }
+        if (activeLocalTracks > 0) {
+            return false
+        }
+        if (hasRemoteNotification) {
             return true
         }
         val sessionLooksPlaying =
@@ -103,16 +112,18 @@ class MultipointGuardPolicy(
         if (!sessionLooksPlaying) {
             return false
         }
-        if (activeLocalTracks > 0 || systemMusicActive) {
+        if (systemMusicActive) {
             return false
         }
         return (nowMs - lastLocalAudioActiveMs) > localAudioGraceMs
     }
 
     fun isLocallyPlaying(nowMs: Long): Boolean {
-        if (hasRemoteVolumeProvider || hasRemoteNotification) return false
-        return activeLocalTracks > 0 ||
-            (playbackState == STATE_PLAYING && (systemMusicActive || (nowMs - lastLocalAudioActiveMs) <= localAudioGraceMs))
+        if (hasRemoteVolumeProvider) return false
+        if (activeLocalTracks > 0) return true
+        if (hasRemoteNotification) return false
+        return playbackState == STATE_PLAYING &&
+            (systemMusicActive || (nowMs - lastLocalAudioActiveMs) <= localAudioGraceMs)
     }
 
     fun shouldClampPlaybackStateToPaused(
@@ -130,18 +141,13 @@ class MultipointGuardPolicy(
         if (hasRemoteVolumeProvider) {
             return Decision(true, "clamp_remote_volume_provider")
         }
+        if (activeLocalTracks > 0) {
+            return Decision(false, "local_audio_active")
+        }
         if (hasRemoteNotification) {
             return Decision(true, "clamp_remote_notification")
         }
-        if (activeLocalTracks > 0 || systemMusicActive) {
-            return Decision(false, "local_audio_active")
-        }
-        val silentPastGrace = (nowMs - lastLocalAudioActiveMs) > localAudioGraceMs
-        return if (silentPastGrace) {
-            Decision(true, "clamp_silent_remote_connect")
-        } else {
-            Decision(false, "within_local_grace")
-        }
+        return Decision(false, "no_explicit_remote_signal")
     }
 
     fun shouldBlockMediaKey(
@@ -328,6 +334,45 @@ class MultipointGuardPolicy(
 
         fun isSkipKey(keyCode: Int): Boolean {
             return keyCode == KEYCODE_MEDIA_NEXT || keyCode == KEYCODE_MEDIA_PREVIOUS
+        }
+
+        private val REMOTE_SUBTEXT_MARKERS = listOf(
+            "listening on ",
+            "playing on ",
+            "connected to ",
+            "wiedergabe auf ",
+            "écoute sur ",
+            "lecture sur ",
+            "escuchando en ",
+            "reproduciendo en ",
+            "ascolto su ",
+            "riproduzione su ",
+            "ouvindo em ",
+            "tocando em ",
+            "luisteren op ",
+            "afspelen op ",
+            "słuchanie na ",
+            "odtwarzanie na ",
+            "слушаете на ",
+            "воспроизведение на ",
+            "で再生中",
+            "で聴いています",
+            "에서 재생 중",
+            "에서 듣는 중",
+        )
+
+        /**
+         * Spotify puts the playlist/radio name in Notification.EXTRA_SUB_TEXT during local playback
+         * (e.g. "Daily Mix 1"), and a device indicator during Spotify Connect (e.g. "Listening on LAPTOP").
+         * Only treat subText as remote when it matches a remote-device indicator.
+         */
+        fun isRemoteNotificationSubText(subText: String?): Boolean {
+            val normalized = subText?.trim()?.lowercase() ?: return false
+            if (normalized.isEmpty()) return false
+            if (REMOTE_SUBTEXT_MARKERS.any { normalized.contains(it) }) {
+                return true
+            }
+            return normalized.contains("正在") && normalized.contains("播放")
         }
     }
 }

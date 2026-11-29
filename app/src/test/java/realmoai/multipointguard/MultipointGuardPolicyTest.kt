@@ -121,10 +121,12 @@ class MultipointGuardPolicyTest {
     }
 
     @Test
-    fun `clamps MediaSession STATE_PLAYING to PAUSED when playing remotely without local audio`() {
+    fun `clamps MediaSession STATE_PLAYING only on explicit remote signals and never on local playback`() {
         val policy = MultipointGuardPolicy(localAudioGraceMs = 1200L)
-        // Playing on laptop: no local AudioTrack and no system music active
-        assertTrue(
+
+        // Startup race when starting local playback after pause (no active track yet, no remote signal):
+        // must NOT clamp STATE_PLAYING to PAUSED
+        assertFalse(
             policy.shouldClampPlaybackStateToPaused(
                 MultipointGuardPolicy.STATE_PLAYING,
                 defaultConfig,
@@ -132,9 +134,22 @@ class MultipointGuardPolicyTest {
             ).shouldBlock,
         )
 
-        // Playing locally on phone: systemMusicActive + active track -> must NOT clamp
-        policy.onAudioFocusGranted()
+        // Remote notification subText ("Listening on LAPTOP") with no local audio MUST clamp immediately
+        policy.onRemoteNotificationState(true)
+        policy.updateLocalAudioSnapshot(activeTrackCount = 0, systemMusicActive = false, nowMs = 5_050L)
+        assertTrue(
+            policy.shouldClampPlaybackStateToPaused(
+                MultipointGuardPolicy.STATE_PLAYING,
+                defaultConfig,
+                5_050L,
+            ).shouldBlock,
+        )
+        assertTrue(policy.shouldBlockMediaKey(MultipointGuardPolicy.KEYCODE_MEDIA_PAUSE, defaultConfig, 5_050L).shouldBlock)
+
+        // When local AAudio/AudioTrack starts, active local audio MUST clear remote notification and unclamp
         policy.updateLocalAudioSnapshot(activeTrackCount = 1, systemMusicActive = true, nowMs = 5_100L)
+        assertFalse(policy.isRemotePlaybackActive(5_100L))
+        assertTrue(policy.isLocallyPlaying(5_100L))
         assertFalse(
             policy.shouldClampPlaybackStateToPaused(
                 MultipointGuardPolicy.STATE_PLAYING,
@@ -143,30 +158,18 @@ class MultipointGuardPolicyTest {
             ).shouldBlock,
         )
 
-        // Even if Spotify holds stale audio focus when switching to Laptop (no active track, no music),
-        // remote notification or silent past grace MUST clamp and block keys!
-        policy.updateLocalAudioSnapshot(activeTrackCount = 0, systemMusicActive = false, nowMs = 7_000L)
+        // Explicit remote volume provider clamps immediately
+        policy.onPlaybackToRemote()
         assertTrue(
             policy.shouldClampPlaybackStateToPaused(
                 MultipointGuardPolicy.STATE_PLAYING,
                 defaultConfig,
-                7_000L,
+                6_000L,
             ).shouldBlock,
         )
-
-        // Remote notification subText ("Listening on LAPTOP") triggers immediately with 0ms delay
-        policy.onRemoteNotificationState(true)
-        policy.updateLocalAudioSnapshot(activeTrackCount = 0, systemMusicActive = true, nowMs = 7_050L)
-        assertTrue(
-            policy.shouldClampPlaybackStateToPaused(
-                MultipointGuardPolicy.STATE_PLAYING,
-                defaultConfig,
-                7_050L,
-            ).shouldBlock,
-        )
-        assertTrue(policy.shouldBlockMediaKey(MultipointGuardPolicy.KEYCODE_MEDIA_PAUSE, defaultConfig, 7_050L).shouldBlock)
 
         // Even if Spotify sends PAUSED, never clamp
+        policy.onPlaybackToLocal()
         policy.onRemoteNotificationState(false)
         policy.onAudioFocusAbandoned()
         assertFalse(
@@ -176,6 +179,17 @@ class MultipointGuardPolicyTest {
                 10_000L,
             ).shouldBlock,
         )
+    }
+
+    @Test
+    fun `distinguishes local playlist subText from remote Spotify Connect subText`() {
+        assertFalse(MultipointGuardPolicy.isRemoteNotificationSubText(null))
+        assertFalse(MultipointGuardPolicy.isRemoteNotificationSubText(""))
+        assertFalse(MultipointGuardPolicy.isRemoteNotificationSubText("SOLO STEPPIN CRETE BOY Radio"))
+        assertFalse(MultipointGuardPolicy.isRemoteNotificationSubText("Daily Mix 1"))
+        assertTrue(MultipointGuardPolicy.isRemoteNotificationSubText("Listening on LAPTOP"))
+        assertTrue(MultipointGuardPolicy.isRemoteNotificationSubText("Listening on Living Room Speaker"))
+        assertTrue(MultipointGuardPolicy.isRemoteNotificationSubText("Wiedergabe auf DESKTOP"))
     }
 
     @Test

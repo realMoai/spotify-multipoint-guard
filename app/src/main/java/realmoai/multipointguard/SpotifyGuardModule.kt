@@ -26,6 +26,7 @@ import android.view.KeyEvent
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
+import java.lang.ref.WeakReference
 import java.lang.reflect.Method
 import java.util.Collections
 import java.util.WeakHashMap
@@ -60,6 +61,17 @@ class SpotifyGuardModule : XposedModule() {
 
     @Volatile
     private var lastNotifiedRemoteState: Boolean? = null
+
+    @Volatile
+    private var activeMediaSession: WeakReference<MediaSession>? = null
+
+    @Volatile
+    private var lastRealPlaybackState: PlaybackState? = null
+
+    @Volatile
+    private var wasLastStateClamped: Boolean = false
+
+    private val replayingInternalState = ThreadLocal.withInitial { false }
 
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
         if (key == GuardConfig.KEY_RESTART_NONCE) {
@@ -130,6 +142,7 @@ class SpotifyGuardModule : XposedModule() {
                 object : AudioManager.AudioPlaybackCallback() {
                     override fun onPlaybackConfigChanged(configs: List<AudioPlaybackConfiguration>) {
                         refreshLocalAudioSnapshot()
+                        reconcileClampedPlaybackState()
                     }
                 },
                 null,
@@ -178,12 +191,14 @@ class SpotifyGuardModule : XposedModule() {
         if (!isPlaybackNotif) return
 
         val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim()
-        val isRemote = !subText.isNullOrEmpty()
+        val isRemote = MultipointGuardPolicy.isRemoteNotificationSubText(subText)
         policy.onRemoteNotificationState(isRemote)
+        refreshLocalAudioSnapshot()
         if (lastNotifiedRemoteState != isRemote) {
             lastNotifiedRemoteState = isRemote
-            debugLog("Notification -> ${if (isRemote) "REMOTE ($subText)" else "LOCAL"}")
+            debugLog("Notification -> ${if (isRemote) "REMOTE ($subText)" else "LOCAL (${subText ?: "none"})"}")
         }
+        reconcileClampedPlaybackState()
     }
 
     @Suppress("DEPRECATION")
@@ -294,25 +309,27 @@ class SpotifyGuardModule : XposedModule() {
                 PlaybackState::class.java,
             )
             hookOnce(setPlaybackState) { chain ->
+                if (replayingInternalState.get() == true) {
+                    return@hookOnce chain.proceed()
+                }
+                val session = chain.thisObject as? MediaSession
+                if (session != null) {
+                    activeMediaSession = WeakReference(session)
+                }
                 val state = chain.getArg(0) as? PlaybackState
+                lastRealPlaybackState = state
                 val rawState = state?.state ?: PlaybackState.STATE_NONE
                 policy.onPlaybackStateChanged(rawState)
                 refreshLocalAudioSnapshot()
                 if (state != null) {
                     val clamp = policy.shouldClampPlaybackStateToPaused(rawState, config, nowMs())
                     if (clamp.shouldBlock) {
+                        wasLastStateClamped = true
                         debugLog("Clamped MediaSession PlaybackState($rawState -> PAUSED): ${clamp.reason}")
-                        val clamped = PlaybackState.Builder(state)
-                            .setState(
-                                PlaybackState.STATE_PAUSED,
-                                state.position,
-                                0f,
-                                state.lastPositionUpdateTime,
-                            )
-                            .build()
-                        return@hookOnce chain.proceed(arrayOf<Any?>(clamped))
+                        return@hookOnce chain.proceed(arrayOf<Any?>(buildPausedState(state)))
                     }
                 }
+                wasLastStateClamped = false
                 chain.proceed()
             }
         }.onFailure { log(Log.WARN, TAG, "Failed hooking setPlaybackState", it) }
@@ -325,6 +342,8 @@ class SpotifyGuardModule : XposedModule() {
             hookOnce(setActive) { chain ->
                 val active = chain.getArg(0) as? Boolean ?: true
                 if (!active) {
+                    wasLastStateClamped = false
+                    lastRealPlaybackState = null
                     policy.onSessionDeactivated()
                 }
                 chain.proceed()
@@ -334,6 +353,9 @@ class SpotifyGuardModule : XposedModule() {
         runCatching {
             val release = MediaSession::class.java.getDeclaredMethod("release")
             hookOnce(release) { chain ->
+                wasLastStateClamped = false
+                lastRealPlaybackState = null
+                activeMediaSession = null
                 policy.onSessionDeactivated()
                 chain.proceed()
             }
@@ -522,6 +544,43 @@ class SpotifyGuardModule : XposedModule() {
             }
         }.onFailure {
             log(Log.WARN, TAG, "Failed hooking onAudioFocusChange on ${listenerClass.name}", it)
+        }
+    }
+
+    private fun buildPausedState(state: PlaybackState): PlaybackState {
+        return PlaybackState.Builder(state)
+            .setState(
+                PlaybackState.STATE_PAUSED,
+                state.position,
+                0f,
+                state.lastPositionUpdateTime,
+            )
+            .build()
+    }
+
+    private fun reconcileClampedPlaybackState() {
+        val session = activeMediaSession?.get() ?: return
+        val realState = lastRealPlaybackState ?: return
+        val rawState = realState.state
+        val clamp = policy.shouldClampPlaybackStateToPaused(rawState, config, nowMs())
+
+        if (wasLastStateClamped && !clamp.shouldBlock) {
+            wasLastStateClamped = false
+            debugLog("Restored MediaSession PlaybackState($rawState): ${clamp.reason}")
+            replayPlaybackState(session, realState)
+        } else if (!wasLastStateClamped && clamp.shouldBlock) {
+            wasLastStateClamped = true
+            debugLog("Retroactively clamped MediaSession PlaybackState($rawState -> PAUSED): ${clamp.reason}")
+            replayPlaybackState(session, buildPausedState(realState))
+        }
+    }
+
+    private fun replayPlaybackState(session: MediaSession, state: PlaybackState) {
+        replayingInternalState.set(true)
+        try {
+            runCatching { session.setPlaybackState(state) }
+        } finally {
+            replayingInternalState.set(false)
         }
     }
 
