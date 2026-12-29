@@ -68,10 +68,15 @@ jobs:
             echo "## What's New in ${CURRENT_TAG}"
             echo ""
             if [ -n "$PREV_TAG" ]; then
-              git log "${PREV_TAG}..${CURRENT_TAG}" --no-merges --pretty=format:"### %s%n%b%n"
+              NOTES=$(git log "${PREV_TAG}..${CURRENT_TAG}" --no-merges --pretty=format:"### %s%n%b%n" -- app/)
+              if [ -n "$NOTES" ]; then
+                printf '%s\n\n' "$NOTES"
+              else
+                git log "${PREV_TAG}..${CURRENT_TAG}" --no-merges --pretty=format:"### %s%n%b%n"
+              fi
               echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${CURRENT_TAG}"
             else
-              git log "${CURRENT_TAG}" --no-merges --pretty=format:"### %s%n%b%n"
+              git log "${CURRENT_TAG}" --no-merges --pretty=format:"### %s%n%b%n" -- app/
             fi
           } > generated_release_notes.md
 
