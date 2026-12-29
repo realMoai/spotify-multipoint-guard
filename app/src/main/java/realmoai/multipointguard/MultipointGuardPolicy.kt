@@ -8,6 +8,7 @@
  */
 class MultipointGuardPolicy(
     private val localAudioGraceMs: Long = DEFAULT_LOCAL_AUDIO_GRACE_MS,
+    private val localPlayResumeGraceMs: Long = DEFAULT_LOCAL_PLAY_RESUME_GRACE_MS,
     private val oscillationWindowMs: Long = DEFAULT_OSCILLATION_WINDOW_MS,
     private val oscillationCooldownMs: Long = DEFAULT_OSCILLATION_COOLDOWN_MS,
 ) {
@@ -47,10 +48,15 @@ class MultipointGuardPolicy(
     @Volatile
     private var lastLocalAudioActiveMs: Long = 0L
 
+    @Volatile
+    private var lastLocalPlayStartMs: Long = -1L
+
     private var lastPlaybackFlipMs: Long = -1L
     private var lastPlaybackFlipWasPlay: Boolean = false
     private var rapidFlipCount: Int = 0
     private var oscillationCooldownUntilMs: Long = 0L
+    private var lastBlockedKeyDownCode: Int = -1
+    private var lastBlockedKeyDownMs: Long = -1L
 
     fun onPlaybackToRemote() {
         hasRemoteVolumeProvider = true
@@ -64,8 +70,12 @@ class MultipointGuardPolicy(
         hasRemoteNotification = isRemote
     }
 
-    fun onPlaybackStateChanged(state: Int) {
+    fun onPlaybackStateChanged(state: Int, nowMs: Long = -1L) {
+        val prev = playbackState
         playbackState = state
+        if (nowMs >= 0L && state == STATE_PLAYING && prev != STATE_PLAYING && !hasRemoteVolumeProvider && !hasRemoteNotification) {
+            lastLocalPlayStartMs = nowMs
+        }
     }
 
     fun onSessionDeactivated() {
@@ -74,8 +84,11 @@ class MultipointGuardPolicy(
         playbackState = STATE_NONE
     }
 
-    fun onAudioFocusGranted() {
+    fun onAudioFocusGranted(nowMs: Long = -1L) {
         hasAudioFocus = true
+        if (nowMs >= 0L && !hasRemoteVolumeProvider && !hasRemoteNotification) {
+            lastLocalPlayStartMs = nowMs
+        }
     }
 
     fun onAudioFocusAbandoned() {
@@ -154,11 +167,40 @@ class MultipointGuardPolicy(
         keyCode: Int,
         config: GuardConfig,
         nowMs: Long,
+        keyAction: Int = ACTION_DOWN,
     ): Decision {
         if (!config.enabled) {
             return Decision(false, "guard_disabled")
         }
 
+        if (keyAction == ACTION_UP) {
+            val pairedDownBlocked = synchronized(lock) {
+                lastBlockedKeyDownCode == keyCode &&
+                    lastBlockedKeyDownMs >= 0L &&
+                    (nowMs - lastBlockedKeyDownMs) <= KEY_UP_PAIR_WINDOW_MS
+            }
+            return if (pairedDownBlocked) {
+                Decision(true, "paired_blocked_key_up($keyCode)")
+            } else {
+                Decision(false, "allowed_key_up($keyCode)")
+            }
+        }
+
+        val decision = evaluateMediaKeyDown(keyCode, config, nowMs)
+        if (decision.shouldBlock) {
+            synchronized(lock) {
+                lastBlockedKeyDownCode = keyCode
+                lastBlockedKeyDownMs = nowMs
+            }
+        }
+        return decision
+    }
+
+    private fun evaluateMediaKeyDown(
+        keyCode: Int,
+        config: GuardConfig,
+        nowMs: Long,
+    ): Decision {
         val remote = isRemotePlaybackActive(nowMs)
         if (remote && config.blockRemoteMediaButtons) {
             if (isPlayPauseStopKey(keyCode)) {
@@ -172,6 +214,14 @@ class MultipointGuardPolicy(
         if (!remote && config.guardLocalDedicatedPause && keyCode == KEYCODE_MEDIA_PAUSE) {
             if (isLocallyPlaying(nowMs)) {
                 return Decision(true, "local_dedicated_pause_key($keyCode)")
+            }
+        }
+
+        if (!remote && config.breakOscillationLoops && keyCode == KEYCODE_MEDIA_PAUSE) {
+            val recentlyStartedLocalPlay = lastLocalPlayStartMs >= 0L &&
+                (nowMs - lastLocalPlayStartMs) <= localPlayResumeGraceMs
+            if (recentlyStartedLocalPlay) {
+                return Decision(true, "post_play_pause_shield($keyCode)")
             }
         }
 
@@ -302,9 +352,14 @@ class MultipointGuardPolicy(
 
     companion object {
         const val DEFAULT_LOCAL_AUDIO_GRACE_MS = 1200L
+        const val DEFAULT_LOCAL_PLAY_RESUME_GRACE_MS = 1500L
         const val DEFAULT_OSCILLATION_WINDOW_MS = 2500L
         const val DEFAULT_OSCILLATION_COOLDOWN_MS = 3000L
-        private const val OSCILLATION_TRIP_THRESHOLD = 2
+        private const val OSCILLATION_TRIP_THRESHOLD = 3
+        private const val KEY_UP_PAIR_WINDOW_MS = 1000L
+
+        const val ACTION_DOWN = 0
+        const val ACTION_UP = 1
 
         const val STATE_NONE = 0
         const val STATE_STOPPED = 1

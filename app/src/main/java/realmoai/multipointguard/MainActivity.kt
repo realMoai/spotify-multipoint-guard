@@ -197,20 +197,22 @@ private fun MultipointGuardScreen() {
         if (isRestarting) return
         triggerThudHaptic(context, view)
         isRestarting = true
+        val openInBackground = config.restartSpotifyInBackground
         coroutineScope.launch {
-            val result = performSilentSpotifyRestart(
+            val result = performSpotifyRestart(
                 context = context,
                 isHookedInProcess = hookedProcessInfo != null,
                 remotePrefs = prefs,
+                openInBackground = openInBackground,
             )
             delay(500L)
             refreshServiceState(currentService)
             isRestarting = false
             when (result) {
-                RestartResult.ROOT_SILENT -> {
-                    Toast.makeText(context, "Spotify restarted in background", Toast.LENGTH_SHORT).show()
+                RestartResult.FOREGROUND -> {
+                    Toast.makeText(context, "Spotify restarted", Toast.LENGTH_SHORT).show()
                 }
-                RestartResult.IN_PROCESS_SILENT -> {
+                RestartResult.ROOT_SILENT, RestartResult.IN_PROCESS_SILENT -> {
                     Toast.makeText(context, "Spotify restarted in background", Toast.LENGTH_SHORT).show()
                 }
                 RestartResult.IN_PROCESS_STOPPED -> {
@@ -565,6 +567,18 @@ private fun MultipointGuardScreen() {
                     SmallTitle(text = "Diagnostics")
                     Card(modifier = Modifier.padding(horizontal = 12.dp)) {
                         SwitchPreference(
+                            title = "Restart Spotify in Background",
+                            summary = "Keep Multipoint Guard open instead of launching Spotify to the foreground when restarting",
+                            checked = config.restartSpotifyInBackground,
+                            enabled = controlsEnabled,
+                            onCheckedChange = { checked ->
+                                haptic.performHapticFeedback(
+                                    if (checked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff,
+                                )
+                                updateConfig { it.copy(restartSpotifyInBackground = checked) }
+                            },
+                        )
+                        SwitchPreference(
                             title = "Verbose Xposed Logs",
                             summary = "Log intercepted commands and remote/local state changes to Vector Manager logs",
                             checked = config.debugLogging,
@@ -839,47 +853,65 @@ private fun StatusHeroCard(
 private const val GITHUB_REPO_URL = "https://github.com/realMoai/spotify-multipoint-guard"
 
 private enum class RestartResult {
+    FOREGROUND,
     ROOT_SILENT,
     IN_PROCESS_SILENT,
     IN_PROCESS_STOPPED,
     NEEDS_MANUAL,
 }
 
-private suspend fun performSilentSpotifyRestart(
+private suspend fun performSpotifyRestart(
     context: Context,
     isHookedInProcess: Boolean,
     remotePrefs: SharedPreferences?,
+    openInBackground: Boolean,
 ): RestartResult {
-    // Tier 1: Root force-stop + silent background service warmup (stays inside Multipoint Guard)
-    val suRestartOk = withContext(Dispatchers.IO) {
+    // Tier 1: Root force-stop
+    val suStopped = withContext(Dispatchers.IO) {
         runCatching {
             val stopProc = ProcessBuilder("su", "-c", "am force-stop ${GuardConfig.SPOTIFY_PACKAGE}")
                 .redirectErrorStream(true)
                 .start()
-            if (stopProc.waitFor() != 0) return@runCatching false
-
-            val wakeProc = ProcessBuilder(
-                "su",
-                "-c",
-                "am start-service -a com.spotify.music.ACTION_ALARM_WARMUP -n com.spotify.music/.alarmlauncher.SpotifyAlarmLauncherService",
-            )
-                .redirectErrorStream(true)
-                .start()
-            wakeProc.waitFor()
-            true
+            stopProc.waitFor() == 0
         }.getOrDefault(false)
     }
 
-    if (suRestartOk) {
+    if (suStopped) {
+        delay(350L)
+        if (!openInBackground) {
+            if (launchSpotifyForeground(context)) {
+                return RestartResult.FOREGROUND
+            }
+        }
+        val woke = wakeSpotifySilentlyViaBind(context)
+        if (!woke) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    ProcessBuilder(
+                        "su",
+                        "-c",
+                        "am broadcast -a android.intent.action.MEDIA_BUTTON -p ${GuardConfig.SPOTIFY_PACKAGE}",
+                    )
+                        .redirectErrorStream(true)
+                        .start()
+                        .waitFor()
+                }
+            }
+        }
         return RestartResult.ROOT_SILENT
     }
 
-    // Tier 2: Zero-root in-process self-kill + attempt silent service bind (no Activity popup!)
+    // Tier 2: Zero-root in-process self-kill
     if (isHookedInProcess && remotePrefs != null) {
         remotePrefs.edit()
             .putLong(GuardConfig.KEY_RESTART_NONCE, System.currentTimeMillis())
             .apply()
         delay(500L)
+        if (!openInBackground) {
+            if (launchSpotifyForeground(context)) {
+                return RestartResult.FOREGROUND
+            }
+        }
         val boundSilently = wakeSpotifySilentlyViaBind(context)
         return if (boundSilently) {
             RestartResult.IN_PROCESS_SILENT
@@ -891,22 +923,65 @@ private suspend fun performSilentSpotifyRestart(
     return RestartResult.NEEDS_MANUAL
 }
 
+private fun launchSpotifyForeground(context: Context): Boolean {
+    val launchIntent = context.packageManager
+        .getLaunchIntentForPackage(GuardConfig.SPOTIFY_PACKAGE)
+        ?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        } ?: return false
+    return runCatching {
+        context.startActivity(launchIntent)
+        true
+    }.getOrDefault(false)
+}
+
 private suspend fun wakeSpotifySilentlyViaBind(context: Context): Boolean {
-    val intent = Intent("com.spotify.mobile.appprotocol.action.BIND_PROTOCOL_SERVICE").apply {
+    val browseIntent = Intent("android.media.browse.MediaBrowserService").apply {
         setPackage(GuardConfig.SPOTIFY_PACKAGE)
     }
+    val resolvedService = runCatching {
+        val matches = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.packageManager.queryIntentServices(
+                browseIntent,
+                android.content.pm.PackageManager.ResolveInfoFlags.of(0L),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.queryIntentServices(browseIntent, 0)
+        }
+        matches.firstOrNull { it.serviceInfo?.exported == true }?.serviceInfo?.let {
+            ComponentName(it.packageName, it.name)
+        }
+    }.getOrNull() ?: ComponentName(
+        GuardConfig.SPOTIFY_PACKAGE,
+        "com.spotify.mediabrowserservice.mediabrowserservice.SpotifyMediaBrowserService",
+    )
+
+    val bindIntent = Intent("android.media.browse.MediaBrowserService").apply {
+        component = resolvedService
+    }
+
+    val connected = kotlinx.coroutines.CompletableDeferred<Boolean>()
     val conn = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {}
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            connected.complete(true)
+        }
+
         override fun onServiceDisconnected(name: ComponentName?) {}
     }
+
     val bound = runCatching {
-        context.bindService(intent, conn, Context.BIND_AUTO_CREATE)
+        context.bindService(bindIntent, conn, Context.BIND_AUTO_CREATE)
     }.getOrDefault(false)
-    if (bound) {
-        delay(900L)
-        runCatching { context.unbindService(conn) }
-    }
-    return bound
+
+    if (!bound) return false
+
+    val didConnect = kotlinx.coroutines.withTimeoutOrNull(2000L) {
+        connected.await()
+    } ?: false
+    delay(400L)
+    runCatching { context.unbindService(conn) }
+    return didConnect
 }
 
 @Suppress("DEPRECATION")

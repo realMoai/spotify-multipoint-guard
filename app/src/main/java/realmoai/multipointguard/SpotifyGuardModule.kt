@@ -240,7 +240,7 @@ class SpotifyGuardModule : XposedModule() {
                 val keyEvent = extractKeyEvent(intent)
                 val broadcastDecision = policy.shouldBlockMediaButtonBroadcast(config, nowMs())
                 val keyDecision = if (!broadcastDecision.shouldBlock && keyEvent != null) {
-                    policy.shouldBlockMediaKey(keyEvent.keyCode, config, nowMs())
+                    policy.shouldBlockMediaKey(keyEvent.keyCode, config, nowMs(), keyEvent.action)
                 } else {
                     broadcastDecision
                 }
@@ -319,7 +319,7 @@ class SpotifyGuardModule : XposedModule() {
                 val state = chain.getArg(0) as? PlaybackState
                 lastRealPlaybackState = state
                 val rawState = state?.state ?: PlaybackState.STATE_NONE
-                policy.onPlaybackStateChanged(rawState)
+                policy.onPlaybackStateChanged(rawState, nowMs())
                 refreshLocalAudioSnapshot()
                 if (state != null) {
                     val clamp = policy.shouldClampPlaybackStateToPaused(rawState, config, nowMs())
@@ -370,7 +370,7 @@ class SpotifyGuardModule : XposedModule() {
                 val keyEvent = intent?.let(::extractKeyEvent)
                 if (keyEvent != null) {
                     refreshLocalAudioSnapshot()
-                    val decision = policy.shouldBlockMediaKey(keyEvent.keyCode, config, nowMs())
+                    val decision = policy.shouldBlockMediaKey(keyEvent.keyCode, config, nowMs(), keyEvent.action)
                     if (decision.shouldBlock) {
                         debugLog(
                             "Dropped onMediaButtonEvent(key=${KeyEvent.keyCodeToString(keyEvent.keyCode)}, " +
@@ -480,7 +480,7 @@ class SpotifyGuardModule : XposedModule() {
             hookOnce(requestFocusV26) { chain ->
                 val res = chain.proceed() as? Int ?: AudioManager.AUDIOFOCUS_REQUEST_FAILED
                 if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-                    policy.onAudioFocusGranted()
+                    policy.onAudioFocusGranted(nowMs())
                 }
                 res
             }
@@ -498,7 +498,7 @@ class SpotifyGuardModule : XposedModule() {
                 listener?.let { hookAudioFocusListenerClass(it.javaClass) }
                 val res = chain.proceed() as? Int ?: AudioManager.AUDIOFOCUS_REQUEST_FAILED
                 if (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-                    policy.onAudioFocusGranted()
+                    policy.onAudioFocusGranted(nowMs())
                 }
                 res
             }

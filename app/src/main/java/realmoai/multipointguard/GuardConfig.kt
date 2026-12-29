@@ -26,7 +26,8 @@ data class GuardConfig(
     val guardLocalDedicatedPause: Boolean = false,
     val ignoreTransientAudioFocusLoss: Boolean = false,
     val ignorePermanentAudioFocusLoss: Boolean = false,
-    // Diagnostics
+    // Diagnostics & app behavior
+    val restartSpotifyInBackground: Boolean = false,
     val debugLogging: Boolean = false,
 ) {
     fun detectPreset(): GuardPreset {
@@ -63,6 +64,7 @@ data class GuardConfig(
             .putBoolean(KEY_GUARD_LOCAL_DEDICATED_PAUSE, guardLocalDedicatedPause)
             .putBoolean(KEY_IGNORE_TRANSIENT_FOCUS_LOSS, ignoreTransientAudioFocusLoss)
             .putBoolean(KEY_IGNORE_PERMANENT_FOCUS_LOSS, ignorePermanentAudioFocusLoss)
+            .putBoolean(KEY_RESTART_SPOTIFY_IN_BACKGROUND, restartSpotifyInBackground)
             .putBoolean(KEY_DEBUG_LOGGING, debugLogging)
     }
 
@@ -81,6 +83,7 @@ data class GuardConfig(
         const val KEY_GUARD_LOCAL_DEDICATED_PAUSE = "guard_local_dedicated_pause"
         const val KEY_IGNORE_TRANSIENT_FOCUS_LOSS = "ignore_transient_focus_loss"
         const val KEY_IGNORE_PERMANENT_FOCUS_LOSS = "ignore_permanent_focus_loss"
+        const val KEY_RESTART_SPOTIFY_IN_BACKGROUND = "restart_spotify_in_background"
         const val KEY_DEBUG_LOGGING = "debug_logging"
         const val KEY_RESTART_NONCE = "restart_nonce"
 
@@ -107,6 +110,7 @@ data class GuardConfig(
             }
             return base.copy(
                 enabled = current.enabled,
+                restartSpotifyInBackground = current.restartSpotifyInBackground,
                 debugLogging = current.debugLogging,
             )
         }
@@ -131,6 +135,8 @@ data class GuardConfig(
                     prefs.getBoolean(KEY_IGNORE_TRANSIENT_FOCUS_LOSS, false),
                 ignorePermanentAudioFocusLoss =
                     prefs.getBoolean(KEY_IGNORE_PERMANENT_FOCUS_LOSS, false),
+                restartSpotifyInBackground =
+                    prefs.getBoolean(KEY_RESTART_SPOTIFY_IN_BACKGROUND, false),
                 debugLogging = prefs.getBoolean(KEY_DEBUG_LOGGING, false),
             )
         }

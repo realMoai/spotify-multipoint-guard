@@ -75,7 +75,7 @@ class MultipointGuardPolicyTest {
     }
 
     @Test
-    fun `oscillation breaker trips on rapid pause play ping pong and recovers after cooldown`() {
+    fun `oscillation breaker allows pause-play auto-resume and trips on third flip`() {
         val policy = MultipointGuardPolicy(
             oscillationWindowMs = 2500L,
             oscillationCooldownMs = 3000L,
@@ -87,12 +87,51 @@ class MultipointGuardPolicyTest {
 
         // First pause allowed
         assertFalse(policy.shouldBlockTransportCommand(MultipointGuardPolicy.TransportCommand.PAUSE, defaultConfig, 1_100L).shouldBlock)
-        // Rapid opposing play within 2500ms trips oscillation breaker
-        assertTrue(policy.shouldBlockTransportCommand(MultipointGuardPolicy.TransportCommand.PLAY, defaultConfig, 1_800L).shouldBlock)
-        // Subsequent pause during 3000ms cooldown is also swallowed
-        assertTrue(policy.shouldBlockTransportCommand(MultipointGuardPolicy.TransportCommand.PAUSE, defaultConfig, 2_500L).shouldBlock)
-        // After cooldown expires (1800 + 3000 = 4800), normal control works again
-        assertFalse(policy.shouldBlockTransportCommand(MultipointGuardPolicy.TransportCommand.PAUSE, defaultConfig, 5_000L).shouldBlock)
+        // Auto-resume play 660ms later MUST be allowed (earbuds recovering from brief multipoint blip)
+        assertFalse(policy.shouldBlockTransportCommand(MultipointGuardPolicy.TransportCommand.PLAY, defaultConfig, 1_760L).shouldBlock)
+        // Third rapid opposing flip (pause again) trips oscillation breaker so playback stays playing
+        assertTrue(policy.shouldBlockTransportCommand(MultipointGuardPolicy.TransportCommand.PAUSE, defaultConfig, 2_300L).shouldBlock)
+        // Subsequent command during 3000ms cooldown is also swallowed
+        assertTrue(policy.shouldBlockTransportCommand(MultipointGuardPolicy.TransportCommand.PAUSE, defaultConfig, 3_000L).shouldBlock)
+        // After cooldown expires (2300 + 3000 = 5300), normal control works again
+        assertFalse(policy.shouldBlockTransportCommand(MultipointGuardPolicy.TransportCommand.PAUSE, defaultConfig, 5_500L).shouldBlock)
+    }
+
+    @Test
+    fun `post-play pause shield blocks stale AVRCP pause right after local play starts`() {
+        val policy = MultipointGuardPolicy(localPlayResumeGraceMs = 1500L)
+        policy.onPlaybackToLocal()
+        policy.onAudioFocusGranted(nowMs = 10_000L)
+        policy.onPlaybackStateChanged(MultipointGuardPolicy.STATE_PLAYING, nowMs = 10_000L)
+        policy.updateLocalAudioSnapshot(activeTrackCount = 1, systemMusicActive = true, nowMs = 10_050L)
+
+        // 420ms after user taps Play, earbuds send stale AVRCP KEYCODE_MEDIA_PAUSE (DOWN + UP) -> blocked!
+        val down = policy.shouldBlockMediaKey(
+            MultipointGuardPolicy.KEYCODE_MEDIA_PAUSE,
+            defaultConfig,
+            10_420L,
+            MultipointGuardPolicy.ACTION_DOWN,
+        )
+        assertTrue(down.shouldBlock)
+        assertTrue(down.reason.startsWith("post_play_pause_shield"))
+
+        val up = policy.shouldBlockMediaKey(
+            MultipointGuardPolicy.KEYCODE_MEDIA_PAUSE,
+            defaultConfig,
+            10_510L,
+            MultipointGuardPolicy.ACTION_UP,
+        )
+        assertTrue(up.shouldBlock)
+
+        // After 1500ms grace expires, manual pause works normally again
+        assertFalse(
+            policy.shouldBlockMediaKey(
+                MultipointGuardPolicy.KEYCODE_MEDIA_PAUSE,
+                defaultConfig,
+                12_000L,
+                MultipointGuardPolicy.ACTION_DOWN,
+            ).shouldBlock,
+        )
     }
 
     @Test
